@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { 
-  ShoppingCart, Package, User, 
+  ShoppingCart, Package, User, List,
   LogOut, CheckCircle2, AlertCircle, Eye, EyeOff, Search, 
   Plus, Trash2, ChevronRight, ChevronDown, ChevronUp, 
   FileText, X, ArrowLeft, Download, 
@@ -18,8 +18,14 @@ import {
   User as FirebaseUser
 } from 'firebase/auth';
 import { db, auth } from '../firebase';
-import html2pdf from 'html2pdf.js';
+import html2canvas from 'html2canvas';
+import { jsPDF } from 'jspdf';
 import MaterialConfigurator from './MaterialConfigurator';
+import { isCouponMaterial } from '../utils/coupon';
+import { translateProductToFrench, findPriceItem as findPriceItemUtil } from '../utils/productTranslation';
+import { getProductImageUrl, preloadImagesForExport } from '../utils/productImages';
+
+export const COMPANY_LOGO_URL = 'https://i.ibb.co/VWvGMbfH/d2b1a129-b006-40fd-b49f-41b49713a079-1.jpg';
 
 interface CustomerData {
   '客户名': string;
@@ -173,7 +179,11 @@ function translateCategoryFr(cat: string | undefined): string {
   return cat;
 }
 
-export default function CustomerPortal() {
+interface CustomerPortalProps {
+  onBackToStaff?: () => void;
+}
+
+export default function CustomerPortal({ onBackToStaff }: CustomerPortalProps = {}) {
   const [customer, setCustomer] = useState<CustomerData | null>(() => {
     try {
       const saved = localStorage.getItem('ttp_client_session');
@@ -206,53 +216,13 @@ export default function CustomerPortal() {
 
   // Helper to find a price item by code, name, or normalized equivalent
   const findPriceItem = useCallback((item: any) => {
-    const code = item?.materialCode || '';
-    const name = item?.materialName || '';
-    const fr = item?.frenchName || '';
-    const normCode = normalizeText(code);
-    const normName = normalizeText(name);
-    const normFr = normalizeText(fr);
-
-    return prices.find((p: any) => {
-      const pName = normalizeText(p['物料名称']);
-      const pCode = normalizeText(p['物料代码']);
-      return (
-        (pName && (pName === normName || pName === normCode || pName === normFr)) ||
-        (pCode && (pCode === normCode || pCode === normName || pCode === normFr))
-      );
-    }) || prices.find((p: any) => {
-      const pName = normalizeText(p['物料名称']);
-      return pName && normName && (normName.includes(pName) || pName.includes(normName));
-    });
+    return findPriceItemUtil(item, prices);
   }, [prices]);
 
   // Translate product to French for display in orders & details
   const translateProduct = useCallback((item: any) => {
-    if (item?.frenchName && !/[\u4e00-\u9fa5]/.test(item.frenchName)) {
-      return item.frenchName;
-    }
-    const name = item?.materialName || '';
-    const norm = normalizeText(name);
-    if (PRODUCT_ALIASES_FR[norm]) {
-      return PRODUCT_ALIASES_FR[norm];
-    }
-    const priceItem = findPriceItem(item);
-    if (priceItem) {
-      const fr = getFrenchName(priceItem);
-      if (fr) return fr;
-    }
-    // Fallback translation if name contains Chinese characters
-    if (/[\u4e00-\u9fa5]/.test(name)) {
-      if (name.includes('密胺餐盘')) return `ASSIETTE MÉLAMINE ${name.replace(/密胺餐盘/, '').trim()}`;
-      if (name.includes('盆')) return `BASSINE ${name.replace(/盆/, '').trim()}`.trim();
-      if (name.includes('桶')) return `SEAU ${name.replace(/桶/, '').trim()}`.trim();
-      if (name.includes('壶')) return `SATALAS / BIDON ${name.replace(/壶/, '').trim()}`.trim();
-      if (name.includes('杯')) return `GOBLET ${name.replace(/杯/, '').trim()}`.trim();
-      if (name.includes('椅')) return `CHAISE ${name.replace(/椅/, '').trim()}`.trim();
-      if (name.includes('凳')) return `TABOURET ${name.replace(/凳/, '').trim()}`.trim();
-    }
-    return item?.frenchName || item?.materialCode || item?.materialName || '-';
-  }, [findPriceItem]);
+    return translateProductToFrench(item, prices);
+  }, [prices]);
 
   // Login form state
   const [account, setAccount] = useState('');
@@ -780,14 +750,17 @@ export default function CustomerPortal() {
     setOrderSearchKeyword('');
   };
 
-  // Materials list
+  // Materials list - strictly exclude coupon materials (BON DE REDUCTION) from customer self-ordering
   const availableMaterials = useMemo(() => {
-    return prices.filter(p => p['物料代码'] && p['物料名称']);
+    return prices.filter(p => p['物料代码'] && p['物料名称'] && !isCouponMaterial(p));
   }, [prices]);
 
   // Filtered materials by category & search query
   const filteredMaterials = useMemo(() => {
     return availableMaterials.filter(m => {
+      // Double safeguard: customers must NEVER see coupon materials
+      if (isCouponMaterial(m)) return false;
+
       const name = m['物料名称'] || '';
       const french = getFrenchName(m) || '';
       const code = m['物料代码'] || '';
@@ -1126,9 +1099,14 @@ export default function CustomerPortal() {
   // Active order for PDF export template
   const activePdfOrder = pdfTargetOrder || viewingOrder || (customerOrders.length > 0 ? customerOrders[0] : null);
 
-  // Download French Bon de Commande PDF using sales logic (html2pdf with images, categories, and mobile sharing)
-  const downloadFrenchPDF = (orderToExport: any) => {
-    const targetOrder = orderToExport || viewingOrder;
+  // Download French Bon de Commande PDF using sales logic (html2canvas + jsPDF with images, categories, and mobile sharing)
+  const downloadFrenchPDF = (orderToExport?: any) => {
+    const isRealOrder = orderToExport && 
+      typeof orderToExport === 'object' && 
+      !('nativeEvent' in orderToExport) && 
+      !('stopPropagation' in orderToExport) &&
+      ('_docId' in orderToExport || 'items' in orderToExport || 'id' in orderToExport || 'orderNo' in orderToExport);
+    const targetOrder = isRealOrder ? orderToExport : viewingOrder;
     if (!targetOrder) return;
 
     setPdfTargetOrder(targetOrder);
@@ -1142,7 +1120,7 @@ export default function CustomerPortal() {
       }
       const element = orderExportRef.current;
 
-      // Temporarily bring element into layout flow for html2pdf container cloning and dimension calculation
+      // Temporarily bring element into layout flow for html2canvas rendering
       const originalDisplay = element.style.display;
       const originalPosition = element.style.position;
       const originalLeft = element.style.left;
@@ -1154,81 +1132,112 @@ export default function CustomerPortal() {
       element.style.top = '0';
 
       try {
-        // Ensure layout and images have settled before cloning into html2pdf worker
-        await new Promise(r => setTimeout(r, 250));
+        // Preload images into local data URIs so html2canvas renders all images without CORS issues
+        await preloadImagesForExport(element);
+        await new Promise(r => setTimeout(r, 200));
+
+        const canvas = await html2canvas(element, {
+          scale: 2,
+          useCORS: true,
+          allowTaint: true,
+          backgroundColor: '#ffffff',
+          logging: false,
+          scrollY: 0,
+          scrollX: 0
+        });
+
+        element.style.display = originalDisplay;
+        element.style.position = originalPosition;
+        element.style.left = originalLeft;
+        element.style.top = originalTop;
 
         const customerName = targetOrder.customer?.['客户名'] || customer?.['客户名'] || 'Client';
         const totalAmount = targetOrder.items?.reduce((sum: number, item: any) => sum + (item.totalPrice || 0), 0) || targetOrder.totalAmount || 0;
         const filename = `${customerName}_${Math.round(totalAmount)}.pdf`;
 
-        const opt = {
-          margin:       [10, 5, 10, 5] as [number, number, number, number],
-          filename:     filename,
-          image:        { type: 'jpeg' as const, quality: 0.98 },
-          html2canvas:  { 
-            scale: 2, 
-            useCORS: true,
-            allowTaint: true,
-            letterRendering: true,
-            logging: false,
-            scrollY: 0,
-            scrollX: 0
-          },
-          jsPDF:        { unit: 'mm', format: 'a4', orientation: 'portrait' as const },
-          pagebreak:    { mode: ['css', 'legacy'], avoid: ['tr', 'h1', 'h2', 'h3'] }
-        };
+        const pdf = new jsPDF('p', 'mm', 'a4');
+        const pageWidth = 210;
+        const pageHeight = 297;
+        const marginX = 8;
+        const marginY = 8;
+        const contentWidth = pageWidth - marginX * 2; // 194mm
+        const contentHeight = pageHeight - marginY * 2; // 281mm
+
+        const imgWidth = contentWidth;
+        const imgHeight = (canvas.height * imgWidth) / canvas.width;
+
+        if (imgHeight <= contentHeight) {
+          const imgData = canvas.toDataURL('image/jpeg', 0.95);
+          pdf.addImage(imgData, 'JPEG', marginX, marginY, imgWidth, imgHeight);
+        } else {
+          // Multi-page slicing so long orders don't get squashed or cut off
+          const pageCanvas = document.createElement('canvas');
+          const pageCtx = pageCanvas.getContext('2d');
+          const pxPerMm = canvas.width / imgWidth;
+          const pageHeightPx = Math.floor(contentHeight * pxPerMm);
+
+          let renderedHeight = 0;
+          let pageIndex = 0;
+
+          while (renderedHeight < canvas.height) {
+            if (pageIndex > 0) {
+              pdf.addPage();
+            }
+            const chunkHeight = Math.min(pageHeightPx, canvas.height - renderedHeight);
+            pageCanvas.width = canvas.width;
+            pageCanvas.height = chunkHeight;
+
+            if (pageCtx) {
+              pageCtx.fillStyle = '#ffffff';
+              pageCtx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
+              pageCtx.drawImage(
+                canvas,
+                0, renderedHeight, canvas.width, chunkHeight,
+                0, 0, canvas.width, chunkHeight
+              );
+            }
+
+            const chunkData = pageCanvas.toDataURL('image/jpeg', 0.95);
+            const chunkHeightMm = (chunkHeight * imgWidth) / canvas.width;
+            pdf.addImage(chunkData, 'JPEG', marginX, marginY, imgWidth, chunkHeightMm);
+
+            renderedHeight += chunkHeight;
+            pageIndex++;
+          }
+        }
 
         const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
 
-        const restoreElement = () => {
-          element.style.display = originalDisplay;
-          element.style.position = originalPosition;
-          element.style.left = originalLeft;
-          element.style.top = originalTop;
-          setGeneratingPdf(false);
-          setPdfTargetOrder(null);
-        };
-
         if (isMobile) {
-          html2pdf().set(opt).from(element).output('blob').then(async (pdfBlob: Blob) => {
-            restoreElement();
+          const pdfBlob = pdf.output('blob');
+          const url = URL.createObjectURL(pdfBlob);
+          setMobilePdfModal({
+            isOpen: true,
+            url,
+            filename,
+            blob: pdfBlob
+          });
 
-            const url = URL.createObjectURL(pdfBlob);
-            setMobilePdfModal({
-              isOpen: true,
-              url,
-              filename,
-              blob: pdfBlob
-            });
-
-            // Try direct native share
-            const file = new File([pdfBlob], filename, { type: 'application/pdf' });
-            if (navigator.canShare && navigator.canShare({ files: [file] })) {
-              try {
-                await navigator.share({
-                  files: [file],
-                  title: filename,
-                  text: `Bon de commande PDF - ${customerName}`
-                });
-              } catch (shareErr) {
-                console.log('Mobile share dismissed', shareErr);
-              }
+          // Try direct native share
+          const file = new File([pdfBlob], filename, { type: 'application/pdf' });
+          if (navigator.canShare && navigator.canShare({ files: [file] })) {
+            try {
+              await navigator.share({
+                files: [file],
+                title: filename,
+                text: `Bon de commande PDF - ${customerName}`
+              });
+            } catch (shareErr) {
+              console.log('Mobile share dismissed', shareErr);
             }
-          }).catch((err: any) => {
-            console.error('Mobile PDF Blob Generation Error:', err);
-            restoreElement();
-            alert('Échec de la génération du PDF');
-          });
+          }
         } else {
-          // Desktop - Use standard save
-          html2pdf().set(opt).from(element).save().then(() => {
-            restoreElement();
-          }).catch((err: any) => {
-            console.error('PDF Generation Error:', err);
-            restoreElement();
-            alert('Échec de la génération du PDF');
-          });
+          // Desktop - Save PDF directly
+          pdf.save(filename);
         }
+
+        setGeneratingPdf(false);
+        setPdfTargetOrder(null);
       } catch (err) {
         console.error('PDF Generation Setup Error:', err);
         element.style.display = originalDisplay;
@@ -1236,6 +1245,7 @@ export default function CustomerPortal() {
         element.style.left = originalLeft;
         element.style.top = originalTop;
         setGeneratingPdf(false);
+        setPdfTargetOrder(null);
         alert('Échec de la génération du PDF');
       }
     }, 200);
@@ -1246,17 +1256,28 @@ export default function CustomerPortal() {
   // -------------------------------------------------------------
   if (!customer) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center relative py-12 px-4" style={{ backgroundColor: 'var(--bg)' }}>
-        <div className="bg-white p-8 rounded-2xl shadow-sm border border-gray-200 text-center max-w-md w-full relative">
-          <div className="w-14 h-14 bg-blue-50 border border-blue-100 rounded-2xl flex items-center justify-center mx-auto mb-4 text-blue-600 shadow-2xs">
-            <ShoppingCart className="w-7 h-7" />
+      <div className="w-full flex-1 min-h-screen overflow-y-auto flex flex-col items-center relative py-12 px-4" style={{ backgroundColor: 'var(--bg)' }}>
+        <div className="bg-white p-8 rounded-2xl shadow-sm border border-gray-200 text-center max-w-md w-full relative my-auto">
+          <div className="w-24 h-24 rounded-2xl flex items-center justify-center mx-auto mb-4 shadow-sm overflow-hidden bg-white border border-gray-100 p-0">
+            <img 
+              src={COMPANY_LOGO_URL} 
+              alt="Logo" 
+              className="w-full h-full object-cover"
+              onError={(e) => {
+                const target = e.currentTarget;
+                target.style.display = 'none';
+                const parent = target.parentElement;
+                if (parent) {
+                  const fallback = parent.querySelector('.logo-fallback');
+                  if (fallback) (fallback as HTMLElement).style.display = 'block';
+                }
+              }}
+            />
+            <ShoppingCart className="w-8 h-8 text-blue-600 logo-fallback hidden" />
           </div>
           <h1 className="text-2xl font-bold text-gray-900 mb-1">TTP PLASTIQUE</h1>
-          <p className="text-xs font-semibold uppercase tracking-wider text-blue-600 mb-2">
+          <p className="text-xs font-semibold uppercase tracking-wider text-blue-600 mb-6">
             Portail de Commande Client
-          </p>
-          <p className="text-gray-500 text-xs mb-6">
-            Veuillez saisir votre identifiant et votre mot de passe pour accéder à votre espace commande.
           </p>
 
           <form onSubmit={handleLogin} className="space-y-4 text-left">
@@ -1271,15 +1292,13 @@ export default function CustomerPortal() {
               <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
                 Identifiant
               </label>
-              <div className="relative">
-                <User className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
+              <div>
                 <input
                   type="text"
                   required
                   value={account}
                   onChange={(e) => setAccount(e.target.value)}
-                  placeholder="Votre identifiant"
-                  className="theme-input w-full pl-9 pr-3 py-2 text-sm bg-white"
+                  className="theme-input w-full px-3 py-2.5 text-base sm:text-sm bg-white"
                 />
               </div>
             </div>
@@ -1294,13 +1313,12 @@ export default function CustomerPortal() {
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="theme-input w-full pr-10 py-2 text-sm bg-white font-mono"
+                  className="theme-input w-full pl-3 pr-10 py-2.5 text-base sm:text-sm bg-white font-mono"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-600 cursor-pointer"
+                  className="absolute right-3 top-3 text-gray-400 hover:text-gray-600 cursor-pointer"
                 >
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
@@ -1325,11 +1343,41 @@ export default function CustomerPortal() {
               )}
             </button>
 
-            <div className="pt-3 border-t border-gray-100 text-center">
-              <p className="text-[11px] text-gray-400">
-                Vous n'avez pas encore d'identifiant ? Contactez votre commercial assigné.
-              </p>
-            </div>
+            {onBackToStaff && (
+              <div className="pt-2">
+                <div className="relative my-3">
+                  <div className="absolute inset-0 flex items-center">
+                    <div className="w-full border-t border-gray-200" />
+                  </div>
+                  <div className="relative flex justify-center text-xs">
+                    <span className="bg-white px-2.5 text-gray-400 font-medium uppercase tracking-wider text-[10px]">
+                      Espace Collaborateurs / 内部员工
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={onBackToStaff}
+                  className="w-full group bg-slate-50 hover:bg-blue-50/80 active:bg-blue-100 border border-slate-200 hover:border-blue-300 text-slate-800 hover:text-blue-700 py-2.5 px-3.5 rounded-xl transition-all flex items-center justify-between shadow-2xs cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5 text-left">
+                    <div className="w-8 h-8 rounded-lg bg-blue-100/90 text-blue-600 group-hover:bg-blue-600 group-hover:text-white flex items-center justify-center transition-colors shrink-0">
+                      <User className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <div className="text-xs sm:text-sm font-bold text-gray-900 group-hover:text-blue-700 leading-tight">
+                        Connexion Interne (Collaborateurs)
+                      </div>
+                      <div className="text-[11px] text-gray-500 font-normal">
+                        内部员工登录系统（销售 / 财务 / 助销 / 仓管）
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-gray-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-all shrink-0" />
+                </button>
+              </div>
+            )}
           </form>
         </div>
       </div>
@@ -1340,117 +1388,156 @@ export default function CustomerPortal() {
   // RENDER: MAIN CUSTOMER ORDERING SYSTEM (PURE FRENCH INTERFACE)
   // -------------------------------------------------------------
   return (
-    <div className="h-screen w-full flex flex-col bg-slate-50 text-gray-900 font-sans overflow-hidden">
-      {/* Header */}
-      <header className="app-header shrink-0">
-        <div className="flex items-center gap-3">
-          <div className="logo flex items-center gap-2">
-            <ShoppingCart className="w-6 h-6 text-blue-600" />
-            <span className="font-bold text-gray-900">TTP PLASTIQUE</span>
-          </div>
-          <span className="px-2.5 py-0.5 bg-blue-50 text-blue-700 text-xs font-semibold rounded-md border border-blue-200">
+    <div className="min-h-screen w-full flex flex-col bg-slate-50 text-gray-900 font-sans pb-20 sm:pb-0">
+      {/* Header (Consistent with Sales Interface) */}
+      <header className="app-header shrink-0 print:hidden">
+        <div className="logo cursor-pointer flex items-center gap-2.5" onClick={() => { setActiveTab('history'); setViewingOrder(null); }}>
+          <img 
+            src={COMPANY_LOGO_URL} 
+            alt="Logo" 
+            className="w-7 h-7 object-contain rounded-md"
+            onError={(e) => {
+              (e.currentTarget as HTMLElement).style.display = 'none';
+            }}
+          />
+          <span className="truncate font-bold text-gray-900">TTP PLASTIQUE</span>
+          <span className="hidden sm:inline-block px-2.5 py-0.5 bg-blue-50 text-blue-700 text-xs font-semibold rounded-md border border-blue-200">
             Espace Client
           </span>
         </div>
 
-        {/* View Navigation Tabs */}
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => {
-              setActiveTab('order');
-              setViewingOrder(null);
-              setErrorMsg('');
-              refreshCustomerDebts();
-            }}
-            className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-              activeTab === 'order'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-            }`}
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Nouvelle Commande</span>
-          </button>
+        <div className="header-actions flex items-center gap-4 w-full sm:w-auto">
+          {/* View Navigation Tabs (Segmented tabs matching Sales interface) */}
+          <div className="tabs-container">
+            <div className="flex bg-gray-100 p-1 rounded-lg w-max sm:w-auto">
+              <button
+                onClick={() => {
+                  setActiveTab('history');
+                  setViewingOrder(null);
+                  setErrorMsg('');
+                  fetchCustomerOrders();
+                }}
+                className={`px-3 py-1.5 text-sm font-medium rounded-md flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                  activeTab === 'history' && !viewingOrder
+                    ? 'bg-white shadow-xs text-blue-600 font-bold'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                <List className="w-4 h-4" />
+                <span>Mes Commandes</span>
+                {customerOrders.length > 0 && (
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                    activeTab === 'history' && !viewingOrder ? 'bg-blue-100 text-blue-700 font-bold' : 'bg-gray-200 text-gray-700'
+                  }`}>
+                    {customerOrders.length}
+                  </span>
+                )}
+              </button>
 
-          <button
-            onClick={() => {
-              setActiveTab('history');
-              setViewingOrder(null);
-              setErrorMsg('');
-              fetchCustomerOrders();
-            }}
-            className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-              activeTab === 'history'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-            }`}
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>Mes Commandes</span>
-            {customerOrders.length > 0 && (
-              <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${
-                activeTab === 'history' ? 'bg-white text-blue-600 font-bold' : 'bg-gray-200 text-gray-700'
-              }`}>
-                {customerOrders.length}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* Header Tools */}
-        <div className="header-tools">
-          {/* Customer info pill */}
-          <div className="flex items-center gap-2 px-3 py-1 bg-gray-50 border border-gray-200 rounded-lg text-xs">
-            <div className="w-6 h-6 rounded-full bg-blue-100 text-blue-700 font-bold flex items-center justify-center text-xs">
-              {customer['客户名']?.[0]?.toUpperCase() || 'C'}
-            </div>
-            <div className="text-left hidden sm:block">
-              <div className="font-bold text-gray-800 leading-tight">{customer['客户名']}</div>
-              <div className="text-[10px] text-gray-500">
-                {customer['客户代码'] ? `${customer['客户代码']} • ` : ''}
-                Commercial : <span className="font-semibold text-blue-600">{customer['销售'] || '-'}</span>
-              </div>
+              <button
+                onClick={() => {
+                  setActiveTab('order');
+                  setViewingOrder(null);
+                  setErrorMsg('');
+                  refreshCustomerDebts();
+                }}
+                className={`px-3 py-1.5 text-sm font-medium rounded-md flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                  activeTab === 'order' && !viewingOrder
+                    ? 'bg-white shadow-xs text-blue-600 font-bold'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                <Plus className="w-4 h-4" />
+                <span>Nouvelle Commande</span>
+              </button>
             </div>
           </div>
 
-          {/* Logout */}
-          <button 
-            onClick={handleLogout} 
-            className="text-gray-500 hover:text-red-500 transition-colors p-1.5 rounded-lg hover:bg-red-50 cursor-pointer" 
-            title="Se déconnecter"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
+          {/* Header Tools */}
+          <div className="header-tools border-l-0 sm:border-l sm:pl-4 border-gray-200 flex items-center gap-2">
+            {/* Customer info */}
+            <div className="flex items-center gap-2 px-2.5 py-1 bg-gray-50 border border-gray-200 rounded-lg text-xs">
+              <div className="w-7 h-7 sm:w-8 sm:h-8 bg-blue-100 text-blue-700 rounded-full flex items-center justify-center font-bold text-xs sm:text-sm shrink-0">
+                {customer['客户名']?.[0]?.toUpperCase() || 'C'}
+              </div>
+              <div className="text-left hidden md:block max-w-[160px]">
+                <div className="font-bold text-gray-800 leading-tight truncate">{customer['客户名']}</div>
+                <div className="text-[10px] text-gray-500 truncate">
+                  {customer['客户代码'] ? `${customer['客户代码']} • ` : ''}
+                  Commercial : <span className="font-semibold text-blue-600">{customer['销售'] || '-'}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Logout */}
+            <button 
+              onClick={handleLogout} 
+              className="text-gray-500 hover:text-red-500 transition-colors p-1.5 rounded-lg hover:bg-red-50 cursor-pointer ml-1" 
+              title="Se déconnecter"
+            >
+              <LogOut className="w-4 h-4 sm:w-5 sm:h-5" />
+            </button>
+          </div>
         </div>
       </header>
 
+      {/* Mobile Bottom Navigation (Identical to Sales Interface) */}
+      <nav className="sm:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-gray-200 px-4 py-2 flex justify-around items-center z-50 shadow-[0_-2px_10px_rgba(0,0,0,0.05)]">
+        <button 
+          onClick={() => {
+            setActiveTab('history');
+            setViewingOrder(null);
+            fetchCustomerOrders();
+          }}
+          className={`flex flex-col items-center gap-1 p-2 rounded-lg transition-colors relative ${activeTab === 'history' && !viewingOrder ? 'text-blue-600' : 'text-gray-500'}`}
+        >
+          <div className="relative">
+            <List className="w-5 h-5" />
+            {customerOrders.length > 0 && (
+              <span className="absolute -top-1 -right-2 bg-blue-600 text-white rounded-full text-[9px] font-bold px-1 min-w-[14px] text-center leading-tight">
+                {customerOrders.length}
+              </span>
+            )}
+          </div>
+          <span className="text-[10px] font-bold uppercase">Ordre</span>
+        </button>
+
+        <button 
+          onClick={() => {
+            setActiveTab('order');
+            setViewingOrder(null);
+            refreshCustomerDebts();
+          }}
+          className={`flex flex-col items-center gap-1 p-2 rounded-lg transition-colors ${activeTab === 'order' && !viewingOrder ? 'text-blue-600' : 'text-gray-500'}`}
+        >
+          <Plus className="w-5 h-5" />
+          <span className="text-[10px] font-bold uppercase">Nouveau</span>
+        </button>
+
+        <button 
+          onClick={handleLogout}
+          className="flex flex-col items-center gap-1 p-2 text-gray-500 hover:text-red-500 transition-colors"
+        >
+          <LogOut className="w-5 h-5" />
+          <span className="text-[10px] font-bold uppercase">Sortie</span>
+        </button>
+      </nav>
+
       {/* Main Content Layout */}
-      <main className="main-layout flex-1 w-full overflow-y-auto" style={{ height: 'calc(100vh - 60px)', WebkitOverflowScrolling: 'touch' }}>
+      <main className="main-layout flex-1 w-full print:p-0 print:block">
         {/* VIEW 1: ORDER CREATION WIZARD */}
         {activeTab === 'order' && (
-          <div className="w-full flex flex-col items-center">
+          <div className="w-full flex flex-col items-center px-2 sm:px-4">
             {/* Step Navigation Bar */}
-            <div style={{ 
-              display: 'flex', 
-              gap: '20px', 
-              marginBottom: '20px', 
-              width: '100%', 
-              maxWidth: '700px', 
-              justifyContent: 'space-between' 
-            }}>
+            <div className="flex gap-2 sm:gap-4 mb-4 sm:mb-6 w-full max-w-2xl justify-between px-1">
               {[1, 2].map(step => (
                 <div 
                   key={step} 
-                  style={{ 
-                    flex: 1, 
-                    textAlign: 'center', 
-                    padding: '10px', 
-                    borderBottom: currentStep === step ? '3px solid var(--primary)' : '3px solid var(--border)',
-                    color: currentStep === step ? 'var(--primary)' : 'var(--text-muted)',
-                    fontWeight: currentStep === step ? 'bold' : 'normal',
-                    cursor: 'pointer',
-                    fontSize: '0.9rem'
-                  }}
+                  className={`flex-1 text-center py-2 sm:py-2.5 px-2 cursor-pointer text-xs sm:text-sm transition-all rounded-lg sm:rounded-none border-b-2 sm:border-b-3 ${
+                    currentStep === step 
+                      ? 'border-blue-600 text-blue-600 font-bold bg-blue-50/50 sm:bg-transparent' 
+                      : 'border-gray-200 text-gray-500 hover:text-gray-800'
+                  }`}
                   onClick={() => {
                     if (step === 2 && orderItems.length === 0) {
                       setErrorMsg('Veuillez au moins ajouter un produit avant de passer à l\'étape suivante.');
@@ -1475,170 +1562,169 @@ export default function CustomerPortal() {
               </div>
             )}
 
-            {/* Situation Financière & Crédit Client */}
-            <div 
-              style={{ width: '100%', maxWidth: '1000px' }}
-              className={`p-4 sm:p-5 rounded-2xl border mb-5 shadow-xs transition-all ${
-                customerCreditStats.overdueTotal > 0
-                  ? 'bg-red-50/70 border-red-200'
-                  : customerCreditStats.remainingCredit < 0
-                  ? 'bg-amber-50/70 border-amber-200'
-                  : 'bg-white border-gray-200'
-              }`}
-            >
-              <div className="flex flex-col lg:flex-row lg:items-center justify-between pb-3 border-b border-gray-200/70 gap-3">
-                <div className="flex items-center gap-3">
-                  <div className={`p-2.5 rounded-xl flex items-center justify-center shrink-0 ${
-                    customerCreditStats.overdueTotal > 0
-                      ? 'bg-red-100 text-red-600'
-                      : customerCreditStats.remainingCredit < 0
-                      ? 'bg-amber-100 text-amber-700'
-                      : 'bg-blue-50 text-blue-600'
-                  }`}>
-                    <CreditCard className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="font-bold text-gray-900 text-base">
-                        Situation Financière & Impayés Client
-                      </h3>
-                      {customerCreditStats.overdueTotal > 0 && (
-                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-600 text-white animate-pulse">
-                          ⚠️ {customerCreditStats.overdueDebts.length} échéance(s) échue(s)
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-gray-500 mt-0.5">
-                      Suivi officiel de votre encours de crédit commercial et des échéances de règlement.
-                    </p>
-                  </div>
-                </div>
-
-                {/* Financial KPI Badges */}
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <div className="bg-white px-3 py-1.5 rounded-xl border border-gray-200 shadow-2xs">
-                    <span className="text-gray-500 block text-[11px]">Crédit Total</span>
-                    <span className="font-bold font-mono text-blue-700 text-sm">
-                      CFA {Math.round(customerCreditStats.totalCredit).toLocaleString('fr-FR')}
-                    </span>
-                  </div>
-
-                  <div className={`px-3 py-1.5 rounded-xl border shadow-2xs ${
-                    customerCreditStats.remainingCredit < 0 
-                      ? 'bg-red-100 border-red-300 text-red-900' 
-                      : 'bg-white border-gray-200'
-                  }`}>
-                    <span className="text-gray-500 block text-[11px]">Crédit Restant</span>
-                    <span className={`font-bold font-mono text-sm ${
-                      customerCreditStats.remainingCredit < 0 ? 'text-red-700 font-extrabold' : 'text-emerald-700'
+            {/* Situation Financière & Crédit Client (Only displayed in Step 1 as requested) */}
+            {currentStep === 1 && (
+              <div 
+                style={{ width: '100%', maxWidth: '1000px' }}
+                className={`p-4 sm:p-5 rounded-2xl border mb-5 shadow-xs transition-all ${
+                  customerCreditStats.overdueTotal > 0
+                    ? 'bg-red-50/70 border-red-200'
+                    : customerCreditStats.remainingCredit < 0
+                    ? 'bg-amber-50/70 border-amber-200'
+                    : 'bg-white border-gray-200'
+                }`}
+              >
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between pb-3 border-b border-gray-200/70 gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className={`p-2.5 rounded-xl flex items-center justify-center shrink-0 ${
+                      customerCreditStats.overdueTotal > 0
+                        ? 'bg-red-100 text-red-600'
+                        : customerCreditStats.remainingCredit < 0
+                        ? 'bg-amber-100 text-amber-700'
+                        : 'bg-blue-50 text-blue-600'
                     }`}>
-                      CFA {Math.round(customerCreditStats.remainingCredit).toLocaleString('fr-FR')}
-                      {customerCreditStats.remainingCredit < 0 && (
-                        <span className="ml-1 text-[10px] font-extrabold uppercase text-red-600">(Dépassement)</span>
-                      )}
-                    </span>
+                      <CreditCard className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="font-bold text-gray-900 text-base">
+                          Situation Financière & Impayés Client
+                        </h3>
+                        {customerCreditStats.overdueTotal > 0 && (
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-600 text-white animate-pulse">
+                            ⚠️ {customerCreditStats.overdueDebts.length} échéance(s) échue(s)
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        Suivi officiel de votre encours de crédit commercial et des échéances de règlement.
+                      </p>
+                    </div>
                   </div>
 
-                  <div className="bg-white px-3 py-1.5 rounded-xl border border-gray-200 shadow-2xs">
-                    <span className="text-gray-500 block text-[11px]">Total Dû / Impayés</span>
-                    <span className="font-bold font-mono text-red-600 text-sm">
-                      CFA {Math.round(customerCreditStats.totalDebt).toLocaleString('fr-FR')}
-                    </span>
+                  {/* Financial KPI Badges */}
+                  <div className="grid grid-cols-3 gap-1.5 sm:gap-2 text-xs w-full lg:w-auto mt-2 lg:mt-0">
+                    <div className="bg-white p-2 sm:px-3 sm:py-1.5 rounded-xl border border-gray-200 shadow-2xs text-center sm:text-left">
+                      <span className="text-gray-500 block text-[10px] sm:text-[11px] truncate">Crédit Total</span>
+                      <span className="font-bold font-mono text-blue-700 text-xs sm:text-sm truncate block">
+                        CFA {Math.round(customerCreditStats.totalCredit).toLocaleString('fr-FR')}
+                      </span>
+                    </div>
+
+                    <div className={`p-2 sm:px-3 sm:py-1.5 rounded-xl border shadow-2xs text-center sm:text-left ${
+                      customerCreditStats.remainingCredit < 0 
+                        ? 'bg-red-100 border-red-300 text-red-900' 
+                        : 'bg-white border-gray-200'
+                    }`}>
+                      <span className="text-gray-500 block text-[10px] sm:text-[11px] truncate">Crédit Restant</span>
+                      <span className={`font-bold font-mono text-xs sm:text-sm truncate block ${
+                        customerCreditStats.remainingCredit < 0 ? 'text-red-700 font-extrabold' : 'text-emerald-700'
+                      }`}>
+                        CFA {Math.round(customerCreditStats.remainingCredit).toLocaleString('fr-FR')}
+                      </span>
+                    </div>
+
+                    <div className="bg-white p-2 sm:px-3 sm:py-1.5 rounded-xl border border-gray-200 shadow-2xs text-center sm:text-left">
+                      <span className="text-gray-500 block text-[10px] sm:text-[11px] truncate">Total Dû</span>
+                      <span className="font-bold font-mono text-red-600 text-xs sm:text-sm truncate block">
+                        CFA {Math.round(customerCreditStats.totalDebt).toLocaleString('fr-FR')}
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              {/* Overdue Warning Alert if any */}
-              {customerCreditStats.overdueTotal > 0 && (
-                <div className="mt-3 p-3 bg-red-100/90 border border-red-300 rounded-xl text-xs text-red-900 flex items-center justify-between flex-wrap gap-2">
-                  <div className="flex items-center gap-2 font-bold">
-                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-                    <span>Attention : Vous avez des factures arrivées à échéance non réglées !</span>
+                {/* Overdue Warning Alert if any */}
+                {customerCreditStats.overdueTotal > 0 && (
+                  <div className="mt-3 p-3 bg-red-100/90 border border-red-300 rounded-xl text-xs text-red-900 flex items-center justify-between flex-wrap gap-2">
+                    <div className="flex items-center gap-2 font-bold">
+                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                      <span>Attention : Vous avez des factures arrivées à échéance non réglées !</span>
+                    </div>
+                    <div className="font-bold font-mono text-sm text-red-800">
+                      Total Échu : CFA {Math.round(customerCreditStats.overdueTotal).toLocaleString('fr-FR')} ({customerCreditStats.overdueDebts.length} facture(s) en retard)
+                    </div>
                   </div>
-                  <div className="font-bold font-mono text-sm text-red-800">
-                    Total Échu : CFA {Math.round(customerCreditStats.overdueTotal).toLocaleString('fr-FR')} ({customerCreditStats.overdueDebts.length} facture(s) en retard)
-                  </div>
-                </div>
-              )}
+                )}
 
-              {/* Debts breakdown list */}
-              {customerCreditStats.custDebts.length > 0 ? (
-                <div className="mt-3">
-                  <div className="text-xs font-semibold text-gray-700 mb-2 flex items-center justify-between">
-                    <span>Détail des échéances en attente ({customerCreditStats.custDebts.length}) :</span>
-                    <span className="text-[11px] text-gray-500 font-normal">Classées par date d'échéance</span>
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-56 overflow-y-auto pr-1">
-                    {customerCreditStats.custDebts.map((d, dIdx) => {
-                      const isOd = checkIsOverdue(d.dueDate);
-                      return (
-                        <div 
-                          key={dIdx} 
-                          className={`flex flex-col sm:flex-row sm:items-center justify-between p-2.5 rounded-lg text-xs font-mono border transition-all ${
-                            isOd 
-                              ? 'bg-red-50/80 border-red-200 text-red-900 shadow-2xs' 
-                              : 'bg-white border-gray-200 text-gray-800 shadow-2xs hover:border-gray-300'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                            <span className={`w-2 h-2 rounded-full shrink-0 ${isOd ? 'bg-red-500 animate-pulse' : 'bg-emerald-500'}`} />
-                            {d.orderNo ? (
-                              <button
-                                type="button"
-                                disabled={generatingPdf && pdfTargetOrder?.id === d.orderNo}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const orderObj = buildOrderFromDebt(d);
-                                  downloadFrenchPDF(orderObj);
-                                }}
-                                className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 hover:text-blue-900 font-bold rounded-lg border border-blue-200 hover:border-blue-300 transition-all flex items-center gap-1.5 cursor-pointer text-xs group shadow-2xs disabled:opacity-50"
-                                title="Cliquer pour télécharger directement le Bon de Commande (PDF)"
-                              >
-                                {generatingPdf && pdfTargetOrder?.id === d.orderNo ? (
-                                  <div className="animate-spin rounded-full h-3 w-3 border-2 border-blue-600 border-t-transparent shrink-0" />
-                                ) : (
-                                  <Download className="w-3.5 h-3.5 text-blue-600 group-hover:text-blue-800 shrink-0" />
-                                )}
-                                <span className="underline decoration-blue-300 group-hover:decoration-blue-700 font-mono">#{d.orderNo}</span>
-                                <span className="text-[10px] bg-blue-200/80 text-blue-800 px-1 py-0.2 rounded font-semibold">PDF</span>
-                              </button>
-                            ) : null}
-                            <span className="whitespace-nowrap text-xs">
-                              Échéance : <strong>{d.dueDate}</strong>
-                            </span>
-                            {isOd && (
-                              <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-200 text-red-800 font-bold uppercase shrink-0">
-                                ÉCHU
+                {/* Debts breakdown list */}
+                {customerCreditStats.custDebts.length > 0 ? (
+                  <div className="mt-3">
+                    <div className="text-xs font-semibold text-gray-700 mb-2 flex items-center justify-between">
+                      <span>Détail des échéances en attente ({customerCreditStats.custDebts.length}) :</span>
+                      <span className="text-[11px] text-gray-500 font-normal">Classées par date d'échéance</span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-56 overflow-y-auto pr-1">
+                      {customerCreditStats.custDebts.map((d, dIdx) => {
+                        const isOd = checkIsOverdue(d.dueDate);
+                        return (
+                          <div 
+                            key={dIdx} 
+                            className={`flex flex-col sm:flex-row sm:items-center justify-between p-2.5 rounded-lg text-xs font-mono border transition-all ${
+                              isOd 
+                                ? 'bg-red-50/80 border-red-200 text-red-900 shadow-2xs' 
+                                : 'bg-white border-gray-200 text-gray-800 shadow-2xs hover:border-gray-300'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                              <span className={`w-2 h-2 rounded-full shrink-0 ${isOd ? 'bg-red-500 animate-pulse' : 'bg-emerald-500'}`} />
+                              {d.orderNo ? (
+                                <button
+                                  type="button"
+                                  disabled={generatingPdf && pdfTargetOrder?.id === d.orderNo}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const orderObj = buildOrderFromDebt(d);
+                                    downloadFrenchPDF(orderObj);
+                                  }}
+                                  className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 hover:text-blue-900 font-bold rounded-lg border border-blue-200 hover:border-blue-300 transition-all flex items-center gap-1.5 cursor-pointer text-xs group shadow-2xs disabled:opacity-50"
+                                  title="Cliquer pour télécharger directement le Bon de Commande (PDF)"
+                                >
+                                  {generatingPdf && pdfTargetOrder?.id === d.orderNo ? (
+                                    <div className="animate-spin rounded-full h-3 w-3 border-2 border-blue-600 border-t-transparent shrink-0" />
+                                  ) : (
+                                    <Download className="w-3.5 h-3.5 text-blue-600 group-hover:text-blue-800 shrink-0" />
+                                  )}
+                                  <span className="underline decoration-blue-300 group-hover:decoration-blue-700 font-mono">#{d.orderNo}</span>
+                                  <span className="text-[10px] bg-blue-200/80 text-blue-800 px-1 py-0.2 rounded font-semibold">PDF</span>
+                                </button>
+                              ) : null}
+                              <span className="whitespace-nowrap text-xs">
+                                Échéance : <strong>{d.dueDate}</strong>
                               </span>
-                            )}
+                              {isOd && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-200 text-red-800 font-bold uppercase shrink-0">
+                                  ÉCHU
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center justify-between sm:justify-end gap-2 mt-1 sm:mt-0">
+                              <span className={`font-bold shrink-0 whitespace-nowrap text-xs ${isOd ? 'text-red-700' : 'text-gray-900'}`}>
+                                CFA {Math.round(d.amount).toLocaleString('fr-FR')}
+                              </span>
+                              {d.orderNo && (
+                                <button
+                                  type="button"
+                                  onClick={() => setViewingDebtOrder(d)}
+                                  className="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer"
+                                  title="Voir les détails de la commande à l'écran"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          <div className="flex items-center justify-between sm:justify-end gap-2 mt-1 sm:mt-0">
-                            <span className={`font-bold shrink-0 whitespace-nowrap text-xs ${isOd ? 'text-red-700' : 'text-gray-900'}`}>
-                              CFA {Math.round(d.amount).toLocaleString('fr-FR')}
-                            </span>
-                            {d.orderNo && (
-                              <button
-                                type="button"
-                                onClick={() => setViewingDebtOrder(d)}
-                                className="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer"
-                                title="Voir les détails de la commande à l'écran"
-                              >
-                                <Eye className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              ) : (
-                <div className="mt-3 py-2.5 px-3 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-800 flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>Félicitations ! Aucun impayé en cours. Votre compte est parfaitement à jour.</span>
-                </div>
-              )}
-            </div>
+                ) : (
+                  <div className="mt-3 py-2.5 px-3 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-800 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Félicitations ! Aucun impayé en cours. Votre compte est parfaitement à jour.</span>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* STEP 1: MATERIAL SELECTION & QUANTITY CONFIGURATION */}
             {currentStep === 1 && (
@@ -1673,15 +1759,15 @@ export default function CustomerPortal() {
                   </div>
 
                   {/* Category Filter Pills & Search */}
-                  <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 mb-5 bg-slate-100/80 p-3 rounded-xl">
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 mb-4 bg-slate-100/90 p-2.5 sm:p-3 rounded-xl">
+                    <div className="flex gap-2 overflow-x-auto pb-1.5 sm:pb-0 scrollbar-none flex-nowrap sm:flex-wrap">
                       {CATEGORIES.map(cat => {
                         const isCatActive = selectedCategory === cat.key;
                         return (
                           <button
                             key={cat.key}
                             onClick={() => setSelectedCategory(cat.key)}
-                            className={`px-3.5 py-1.5 rounded-full transition-all text-xs font-medium cursor-pointer ${
+                            className={`px-3.5 py-1.5 rounded-full transition-all text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 ${
                               isCatActive ? 'bg-blue-600 text-white shadow-xs font-bold scale-105' : 'bg-white text-gray-600 border border-gray-200 hover:border-blue-400'
                             }`}
                           >
@@ -1692,11 +1778,11 @@ export default function CustomerPortal() {
                     </div>
                     
                     {/* Search box */}
-                    <div className="relative w-full sm:w-64">
+                    <div className="relative w-full sm:w-64 shrink-0">
                       <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
                       <input
                         type="text"
-                        className="theme-input w-full pl-9 pr-8 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:ring-1 focus:ring-blue-500"
+                        className="theme-input w-full pl-9 pr-8 py-2 text-xs sm:text-sm bg-white border border-gray-200 rounded-lg focus:ring-1 focus:ring-blue-500"
                         placeholder="Rechercher par référence, désignation..."
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
@@ -1712,13 +1798,8 @@ export default function CustomerPortal() {
                     </div>
                   </div>
 
-                  {/* Integrated Materials Grid */}
-                  <div style={{ 
-                    display: 'grid', 
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', 
-                    gap: '16px',
-                    padding: '4px'
-                  }}>
+                  {/* Integrated Materials Grid (1-column on mobile as requested, 2-5 on larger screens) */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5 sm:gap-4 w-full p-0.5">
                     {filteredMaterials.map((m, idx) => (
                       <MaterialConfigurator
                         key={m['物料代码'] || `mat-${idx}`}
@@ -1739,23 +1820,23 @@ export default function CustomerPortal() {
                   </div>
 
                   {/* Bottom Summary Bar & Next Button */}
-                  <div className="flex flex-col sm:flex-row gap-4 mt-8 pt-6 border-t-2 border-gray-100 mb-10 items-center justify-between">
-                    <div className="flex items-center gap-6">
-                      <div>
-                        <div className="text-xs text-gray-400 uppercase font-semibold">Modèles choisis</div>
-                        <div className="text-xl font-bold text-blue-600">
+                  <div className="flex flex-col sm:flex-row gap-4 mt-6 pt-5 border-t-2 border-gray-100 mb-24 sm:mb-8 items-center justify-between w-full">
+                    <div className="grid grid-cols-3 sm:flex items-center gap-2 sm:gap-6 w-full sm:w-auto text-center sm:text-left">
+                      <div className="bg-gray-50 sm:bg-transparent p-2 sm:p-0 rounded-lg">
+                        <div className="text-[10px] sm:text-xs text-gray-400 uppercase font-semibold">Modèles</div>
+                        <div className="text-base sm:text-xl font-bold text-blue-600">
                           {Object.keys(draftOrderItems).filter(k => (draftOrderItems[k] || []).length > 0).length}
                         </div>
                       </div>
-                      <div className="border-l border-gray-200 pl-6">
-                        <div className="text-xs text-gray-400 uppercase font-semibold">Quantité totale</div>
-                        <div className="text-xl font-bold text-gray-800">
-                          {totalQuantity} <span className="text-xs font-normal text-gray-500">pcs</span>
+                      <div className="bg-gray-50 sm:bg-transparent p-2 sm:p-0 rounded-lg sm:border-l sm:border-gray-200 sm:pl-6">
+                        <div className="text-[10px] sm:text-xs text-gray-400 uppercase font-semibold">Total Pièces</div>
+                        <div className="text-base sm:text-xl font-bold text-gray-800">
+                          {totalQuantity} <span className="text-[10px] sm:text-xs font-normal text-gray-500">pcs</span>
                         </div>
                       </div>
-                      <div className="border-l border-gray-200 pl-6">
-                        <div className="text-xs text-gray-400 uppercase font-semibold">Total estimé</div>
-                        <div className="text-xl font-bold text-emerald-600 font-mono">
+                      <div className="bg-gray-50 sm:bg-transparent p-2 sm:p-0 rounded-lg sm:border-l sm:border-gray-200 sm:pl-6">
+                        <div className="text-[10px] sm:text-xs text-gray-400 uppercase font-semibold">Total Estimé</div>
+                        <div className="text-base sm:text-xl font-bold text-emerald-600 font-mono">
                           CFA {Math.round(totalAmount).toLocaleString('fr-FR')}
                         </div>
                       </div>
@@ -1771,12 +1852,38 @@ export default function CustomerPortal() {
                         }
                         setErrorMsg('');
                         setCurrentStep(2);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
                     >
-                      Suivant : Résumé de la commande <ChevronRight className="w-4 h-4 ml-2" />
+                      Aperçu de la commande <ChevronRight className="w-4 h-4 ml-2 inline-block" />
                     </button>
                   </div>
                 </div>
+
+                {/* Mobile Floating Sticky Bar (Step 1 - Quick access without scrolling) */}
+                {orderItems.length > 0 && currentStep === 1 && (
+                  <div className="sm:hidden fixed bottom-[57px] left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-gray-200 px-4 py-2.5 flex items-center justify-between shadow-lg">
+                    <div>
+                      <div className="text-[10px] text-gray-500 uppercase font-semibold">
+                        {Object.keys(draftOrderItems).filter(k => (draftOrderItems[k] || []).length > 0).length} modèle(s) • {totalQuantity} pcs
+                      </div>
+                      <div className="text-base font-black text-blue-600 font-mono">
+                        CFA {Math.round(totalAmount).toLocaleString('fr-FR')}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => {
+                        setErrorMsg('');
+                        setCurrentStep(2);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-bold px-4 py-2 rounded-xl text-xs flex items-center gap-1.5 shadow-md shadow-blue-200 transition-all cursor-pointer"
+                    >
+                      <span>Aperçu ({totalQuantity})</span>
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
               </section>
             )}
 
@@ -1836,13 +1943,13 @@ export default function CustomerPortal() {
                     </button>
                   </div>
                 </div>
-                <div style={{ padding: '16px', paddingBottom: '160px', display: 'flex', flexDirection: 'column', gap: '16px', overflow: 'visible' }}>
+                <div className="p-3 sm:p-5 pb-32 sm:pb-24 flex flex-col gap-4 overflow-visible">
                   {/* Customer Information Card */}
-                  <div className="info-card" style={{ marginBottom: '16px', background: 'white' }}>
+                  <div className="info-card p-4 rounded-xl border border-gray-200" style={{ background: 'white' }}>
                     <div style={{ fontSize: '0.8rem', marginBottom: '8px', borderBottom: '1px solid var(--border)', paddingBottom: '8px' }}>
                       <strong>Informations Client :</strong>
                     </div>
-                    <div style={{ fontSize: '0.8rem', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs sm:text-sm">
                       <div><span style={{ color: 'var(--text-muted)' }}>Nom :</span> <strong className="text-gray-900">{customer['客户名']}</strong></div>
                       <div><span style={{ color: 'var(--text-muted)' }}>Code Client :</span> {customer['客户代码'] || '-'}</div>
                       <div><span style={{ color: 'var(--text-muted)' }}>Téléphone :</span> {customer['电话号码'] || '-'}</div>
@@ -1860,7 +1967,7 @@ export default function CustomerPortal() {
                   </div>
 
                   {/* Selected Items Card */}
-                  <div className="info-card" style={{ background: 'white', marginBottom: '16px' }}>
+                  <div className="info-card p-4 rounded-xl border border-gray-200" style={{ background: 'white' }}>
                     <div style={{ fontSize: '0.8rem', marginBottom: '12px', borderBottom: '1px solid var(--border)', paddingBottom: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <strong>Articles Sélectionnés :</strong>
                       <span className="text-xs text-gray-500 font-medium">
@@ -1875,14 +1982,14 @@ export default function CustomerPortal() {
                     ) : (
                       <div className="space-y-3">
                         {groupedOrderItems.map((group) => (
-                          <div key={group.materialCode} style={{ border: '1px solid var(--border)', borderRadius: '6px', overflow: 'hidden' }}>
+                          <div key={group.materialCode} style={{ border: '1px solid var(--border)', borderRadius: '8px', overflow: 'hidden' }}>
                             {/* Summary Row */}
                             <div 
                               style={{ padding: '10px', background: '#f8fafc', display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}
                               onClick={() => toggleMaterialExpanded(group.materialCode)}
                             >
-                              <div style={{ flex: 1 }}>
-                                <div style={{ fontWeight: 600, fontSize: '0.85rem' }}>
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ fontWeight: 600, fontSize: '0.85rem' }} className="truncate">
                                   {group.frenchName || group.materialName}
                                   {group.frenchName && group.frenchName !== group.materialName && (
                                     <span className="text-xs text-gray-400 font-normal ml-2">({group.materialName})</span>
@@ -1953,7 +2060,7 @@ export default function CustomerPortal() {
                   </div>
 
                   {/* Order Remarks Card */}
-                  <div className="info-card" style={{ background: 'white', marginBottom: '16px' }}>
+                  <div className="info-card p-4 rounded-xl border border-gray-200" style={{ background: 'white' }}>
                     <div style={{ fontSize: '0.8rem', marginBottom: '8px', borderBottom: '1px solid var(--border)', paddingBottom: '8px' }}>
                       <strong>Instructions particulières / Remarques de livraison :</strong>
                     </div>
@@ -1967,7 +2074,7 @@ export default function CustomerPortal() {
                   </div>
 
                   {/* Financial & Quantities Summary Card */}
-                  <div className="info-card" style={{ background: '#f8fafc', marginBottom: '20px', border: '1px solid #e2e8f0' }}>
+                  <div className="info-card p-4 rounded-xl" style={{ background: '#f8fafc', border: '1px solid #e2e8f0' }}>
                     <div className="flex justify-between items-center py-1">
                       <span className="text-sm font-medium text-gray-600">Nombre total de pièces :</span>
                       <span className="text-base font-bold text-gray-900">{totalQuantity} pcs</span>
@@ -1979,27 +2086,27 @@ export default function CustomerPortal() {
                   </div>
 
                   {/* Action Buttons */}
-                  <div style={{ marginTop: '20px', display: 'flex', justifyContent: 'space-between', marginBottom: '40px' }}>
+                  <div className="flex flex-col sm:flex-row justify-between gap-3 mt-6 mb-28 sm:mb-8">
                     <button 
-                      className="theme-btn btn-secondary cursor-pointer" 
-                      style={{ background: '#f1f5f9', color: 'var(--text-main)', padding: '10px 24px' }} 
+                      className="theme-btn btn-secondary w-full sm:w-auto cursor-pointer" 
+                      style={{ background: '#f1f5f9', color: 'var(--text-main)', padding: '12px 24px' }} 
                       onClick={() => setCurrentStep(1)}
                     >
                       Précédent : Modifier les articles
                     </button>
                     <button 
-                      className="theme-btn btn-primary cursor-pointer"
+                      className="theme-btn btn-primary w-full sm:w-auto cursor-pointer"
                       style={{ padding: '12px 36px', fontSize: '1rem', fontWeight: 'bold' }}
                       disabled={isSubmitting || orderItems.length === 0}
                       onClick={handleSubmitOrder}
                     >
                       {isSubmitting ? (
-                        <span className="flex items-center gap-2">
+                        <span className="flex items-center justify-center gap-2">
                           <RefreshCw className="w-4 h-4 animate-spin" />
                           Validation en cours...
                         </span>
                       ) : (
-                        <span className="flex items-center gap-2">
+                        <span className="flex items-center justify-center gap-2">
                           <CheckCircle2 className="w-5 h-5" />
                           Valider et envoyer la commande
                         </span>
@@ -2014,7 +2121,7 @@ export default function CustomerPortal() {
 
         {/* VIEW 2: ORDER HISTORY ("MES COMMANDES") */}
         {activeTab === 'history' && (
-          <div className="w-full flex flex-col items-center pb-24">
+          <div className="w-full flex flex-col items-center pb-28 px-2 sm:px-4">
             {viewingOrder ? (
               /* ORDER DETAIL VIEW */
               <div className="w-full max-w-5xl">
@@ -2063,11 +2170,11 @@ export default function CustomerPortal() {
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2 ml-0 sm:ml-auto">
+                  <div className="flex items-center gap-2 ml-0 sm:ml-auto w-full sm:w-auto">
                     <button
                       onClick={() => downloadFrenchPDF(viewingOrder)}
                       disabled={generatingPdf}
-                      className={`px-4 py-2 ${generatingPdf && pdfTargetOrder?._docId === viewingOrder._docId ? 'bg-blue-400' : 'bg-blue-600 hover:bg-blue-700'} text-white rounded-lg text-xs font-bold transition-all shadow-sm flex items-center gap-2 cursor-pointer disabled:cursor-not-allowed`}
+                      className={`w-full sm:w-auto px-4 py-2 ${generatingPdf && pdfTargetOrder?._docId === viewingOrder._docId ? 'bg-blue-400' : 'bg-blue-600 hover:bg-blue-700'} text-white rounded-lg text-xs font-bold transition-all shadow-sm flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed`}
                     >
                       {generatingPdf && pdfTargetOrder?._docId === viewingOrder._docId ? (
                         <div className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />
@@ -2336,12 +2443,13 @@ export default function CustomerPortal() {
 
                 {/* Détails de la Commande */}
                 <div className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden print:shadow-none print:border-gray-300 mb-6">
-                  <div className="p-6 border-b border-gray-200 print:p-4">
+                  <div className="p-4 sm:p-6 border-b border-gray-200 print:p-4">
                     <h3 className="font-bold text-gray-800">
-                      Détails de la Commande
+                      Détails de la Commande ({(viewingOrder.items || []).length} articles)
                     </h3>
                   </div>
-                  <div className="overflow-x-auto">
+                  {/* Desktop Table View */}
+                  <div className="hidden sm:block overflow-x-auto">
                     <table className="w-full text-left text-sm">
                       <thead className="bg-gray-50 text-gray-600 border-b border-gray-200">
                         <tr>
@@ -2386,10 +2494,71 @@ export default function CustomerPortal() {
                       </tbody>
                     </table>
                   </div>
+
+                  {/* Mobile Item Cards View (Consistent with modern mobile shopping UX) */}
+                  <div className="sm:hidden divide-y divide-gray-100">
+                    {(viewingOrder.items || []).map((it: any, idx: number) => {
+                      const qty = Number(it.quantity) || 0;
+                      const unitPrice = Number(it.unitPrice) || 0;
+                      const subtotal = Number(it.totalPrice) || (qty * unitPrice);
+                      return (
+                        <div key={idx} className="p-3.5 bg-white flex flex-col gap-2">
+                          <div className="flex justify-between items-start gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="font-bold text-gray-900 text-sm leading-snug">
+                                {translateProduct(it)}
+                              </div>
+                              <div className="text-xs text-gray-500 flex items-center gap-2 mt-1 flex-wrap">
+                                <span className="bg-gray-100 text-gray-700 px-1.5 py-0.5 rounded text-[11px] font-medium">
+                                  {translateColor(it.color)}
+                                </span>
+                                <span className="font-mono text-[11px] text-gray-400">
+                                  {it.inventoryCode || it.materialCode}
+                                </span>
+                                {it.specification && (
+                                  <span className="text-[11px] text-gray-400">
+                                    {it.specification}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <span className="font-bold text-blue-600 font-mono text-sm block">
+                                CFA {Math.round(subtotal).toLocaleString('fr-FR')}
+                              </span>
+                              <span className="text-[10px] text-gray-400 font-mono">
+                                {unitPrice.toLocaleString('fr-FR')} / pc
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex justify-between items-center text-xs text-gray-600 pt-1.5 border-t border-gray-50">
+                            <span>Quantité commandée :</span>
+                            <span className="font-bold text-gray-900 bg-gray-100 px-2 py-0.5 rounded font-mono">
+                              {qty.toLocaleString('fr-FR')} pcs
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <div className="p-3.5 bg-gray-50 border-t border-gray-200 flex justify-between items-center">
+                      <div>
+                        <div className="text-[10px] text-gray-500 uppercase font-semibold">Total Pièces</div>
+                        <div className="font-bold text-gray-900 text-base">
+                          {(viewingOrder.items || []).reduce((sum: number, it: any) => sum + (Number(it.quantity) || 0), 0).toLocaleString('fr-FR')} pcs
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[10px] text-gray-500 uppercase font-semibold">Montant Total</div>
+                        <div className="font-bold text-blue-600 font-mono text-xl">
+                          CFA {Math.round(viewingOrder.totalAmount || 0).toLocaleString('fr-FR')}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 </div>
 
                 {/* Back button */}
-                <div className="flex justify-start mb-12">
+                <div className="flex justify-start mb-24 sm:mb-12">
                   <button
                     onClick={() => setViewingOrder(null)}
                     className="px-5 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 font-medium rounded-lg text-sm transition-colors cursor-pointer flex items-center gap-2"
@@ -2403,12 +2572,12 @@ export default function CustomerPortal() {
               /* ORDER LIST VIEW */
               <div className="w-full max-w-7xl">
                 <div className="flex flex-col gap-4 mb-6">
-                  <div className="flex justify-between items-center">
+                  <div className="flex justify-between items-center gap-3">
                     <div>
-                      <h2 className="text-xl font-bold text-gray-800">
+                      <h2 className="text-lg sm:text-xl font-bold text-gray-800">
                         Mes Commandes ({displayedOrders.length})
                       </h2>
-                      <p className="text-xs text-gray-500 mt-0.5">
+                      <p className="text-xs text-gray-500 mt-0.5 hidden sm:block">
                         Consultez l'historique complet de vos commandes et le statut des livraisons.
                       </p>
                     </div>
@@ -2418,19 +2587,20 @@ export default function CustomerPortal() {
                         type="button"
                         onClick={fetchCustomerOrders}
                         disabled={loadingOrders}
-                        className="px-3 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-300 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-2xs cursor-pointer"
+                        className="px-2.5 py-2 sm:px-3 sm:py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-300 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-2xs cursor-pointer"
                         title="Actualiser l'historique des commandes"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${loadingOrders ? 'animate-spin' : ''}`} />
-                        <span>{loadingOrders ? 'Actualisation...' : 'Actualiser'}</span>
+                        <span className="hidden sm:inline">{loadingOrders ? 'Actualisation...' : 'Actualiser'}</span>
                       </button>
 
                       <button 
                         onClick={() => {
                           setActiveTab('order');
+                          setViewingOrder(null);
                           setCurrentStep(1);
                         }}
-                        className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 transition-colors cursor-pointer shadow-sm text-sm"
+                        className="bg-blue-600 hover:bg-blue-700 text-white px-3 sm:px-4 py-2 rounded-lg font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm text-xs sm:text-sm whitespace-nowrap"
                       >
                         <Plus className="w-4 h-4" />
                         <span>Nouvelle Commande</span>
@@ -2693,13 +2863,13 @@ export default function CustomerPortal() {
                       </table>
                     </div>
 
-                    {/* Mobile View Cards */}
+                    {/* Mobile View Cards (Consistent with Sales Interface) */}
                     <div className="sm:hidden flex flex-col gap-3 p-2 bg-gray-50">
                       {displayedOrders.map((order) => {
                         let cardClass = "bg-white p-4 rounded-xl shadow-sm border border-gray-200 active:scale-[0.98] transition-all cursor-pointer";
-                        if (order.status === '待销售审核') cardClass = "bg-amber-50/70 border-amber-300 p-4 rounded-xl shadow-sm active:scale-[0.98] cursor-pointer";
-                        else if (order.status === '销售退回') cardClass = "bg-red-50/70 border-red-300 p-4 rounded-xl shadow-sm active:scale-[0.98] cursor-pointer";
-                        else if (order.status === '已发货') cardClass = "bg-emerald-50/70 border-emerald-300 p-4 rounded-xl shadow-sm active:scale-[0.98] cursor-pointer";
+                        if (order.status === '待销售审核') cardClass = "bg-amber-100 border-amber-300 p-4 rounded-xl shadow-sm active:scale-[0.98] cursor-pointer";
+                        else if (order.status === '销售退回') cardClass = "bg-red-100 border-red-300 p-4 rounded-xl shadow-sm active:scale-[0.98] cursor-pointer";
+                        else if (order.status === '已发货') cardClass = "bg-emerald-100 border-emerald-300 p-4 rounded-xl shadow-sm active:scale-[0.98] cursor-pointer";
 
                         const dateFormatted = order.createdAt?.seconds 
                           ? new Date(order.createdAt.seconds * 1000).toLocaleDateString('fr-FR')
@@ -2713,6 +2883,11 @@ export default function CustomerPortal() {
                           >
                             <div className="flex justify-between items-start mb-2">
                               <div className="flex items-center gap-2">
+                                {((order.id || '').trim().toLowerCase() === 'new order' || (order.createdByCustomer && order.status === '待销售审核')) && (
+                                  <span className="bg-amber-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs animate-pulse">
+                                    PIN
+                                  </span>
+                                )}
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -2754,7 +2929,7 @@ export default function CustomerPortal() {
                               </div>
                             </div>
                             <div className="flex justify-between items-center pt-3 border-t border-gray-100">
-                              <div className="font-bold text-blue-600 text-base font-mono">
+                              <div className="font-bold text-red-600 text-base font-mono">
                                 CFA {order.totalAmount?.toLocaleString('fr-FR')}
                               </div>
                               <div className="flex gap-2" onClick={e => e.stopPropagation()}>
@@ -2768,7 +2943,7 @@ export default function CustomerPortal() {
                                   onClick={() => downloadFrenchPDF(order)}
                                   disabled={generatingPdf}
                                   className="p-1.5 text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg cursor-pointer disabled:opacity-50"
-                                  title="PDF"
+                                  title="Télécharger Bon de Commande (PDF)"
                                 >
                                   {generatingPdf && pdfTargetOrder?._docId === order._docId ? (
                                     <div className="animate-spin rounded-full h-4 w-4 border-2 border-current border-t-transparent" />
@@ -3113,65 +3288,104 @@ export default function CustomerPortal() {
                 </div>
 
                 {viewingDebtOrder.items && viewingDebtOrder.items.length > 0 ? (
-                  <div className="border border-gray-200 rounded-xl overflow-hidden shadow-2xs">
-                    <div className="overflow-x-auto max-h-64">
-                      <table className="w-full text-left text-xs border-collapse font-mono">
-                        <thead className="bg-gray-50 text-gray-600 font-semibold sticky top-0 border-b border-gray-200 z-10">
-                          <tr>
-                            <th className="p-2.5 text-center w-10">#</th>
-                            <th className="p-2.5 font-sans">Désignation du produit</th>
-                            <th className="p-2.5 font-sans">Catégorie</th>
-                            <th className="p-2.5 text-right font-sans">Quantité</th>
-                            <th className="p-2.5 text-right font-sans">P.U (CFA)</th>
-                            <th className="p-2.5 text-right font-sans">Total (CFA)</th>
-                            <th className="p-2.5 text-right font-sans text-red-700">Reste dû</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-gray-100 text-gray-800">
-                          {viewingDebtOrder.items.map((item, itIdx) => (
-                            <tr key={itIdx} className="hover:bg-gray-50/80 transition-colors">
-                              <td className="p-2.5 text-center text-gray-400 text-[11px]">{itIdx + 1}</td>
-                              <td className="p-2.5 font-semibold text-gray-900 font-sans">
-                                {translateProduct(item)}
+                  <>
+                    {/* Desktop Table View */}
+                    <div className="hidden sm:block border border-gray-200 rounded-xl overflow-hidden shadow-2xs">
+                      <div className="overflow-x-auto max-h-64">
+                        <table className="w-full text-left text-xs border-collapse font-mono">
+                          <thead className="bg-gray-50 text-gray-600 font-semibold sticky top-0 border-b border-gray-200 z-10">
+                            <tr>
+                              <th className="p-2.5 text-center w-10">#</th>
+                              <th className="p-2.5 font-sans">Désignation du produit</th>
+                              <th className="p-2.5 font-sans">Catégorie</th>
+                              <th className="p-2.5 text-right font-sans">Quantité</th>
+                              <th className="p-2.5 text-right font-sans">P.U (CFA)</th>
+                              <th className="p-2.5 text-right font-sans">Total (CFA)</th>
+                              <th className="p-2.5 text-right font-sans text-red-700">Reste dû</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-100 text-gray-800">
+                            {viewingDebtOrder.items.map((item, itIdx) => (
+                              <tr key={itIdx} className="hover:bg-gray-50/80 transition-colors">
+                                <td className="p-2.5 text-center text-gray-400 text-[11px]">{itIdx + 1}</td>
+                                <td className="p-2.5 font-semibold text-gray-900 font-sans">
+                                  {translateProduct(item)}
+                                </td>
+                                <td className="p-2.5 text-gray-500 font-sans text-[11px]">
+                                  {translateCategoryFr(item.category)}
+                                </td>
+                                <td className="p-2.5 text-right font-bold text-gray-900">
+                                  {item.quantity.toLocaleString('fr-FR')}
+                                </td>
+                                <td className="p-2.5 text-right text-gray-600">
+                                  {Math.round(item.unitPrice).toLocaleString('fr-FR')}
+                                </td>
+                                <td className="p-2.5 text-right font-semibold text-gray-900">
+                                  {Math.round(item.totalPrice).toLocaleString('fr-FR')}
+                                </td>
+                                <td className="p-2.5 text-right font-bold text-red-700">
+                                  {Math.round(item.unsettledAmount).toLocaleString('fr-FR')}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                          <tfoot className="bg-gray-50/90 font-bold border-t border-gray-200 text-gray-900 sticky bottom-0">
+                            <tr>
+                              <td colSpan={3} className="p-2.5 text-right font-sans">
+                                Total général :
                               </td>
-                              <td className="p-2.5 text-gray-500 font-sans text-[11px]">
-                                {translateCategoryFr(item.category)}
+                              <td className="p-2.5 text-right text-blue-700">
+                                {viewingDebtOrder.items.reduce((s, it) => s + it.quantity, 0).toLocaleString('fr-FR')}
                               </td>
-                              <td className="p-2.5 text-right font-bold text-gray-900">
-                                {item.quantity.toLocaleString('fr-FR')}
+                              <td className="p-2.5"></td>
+                              <td className="p-2.5 text-right text-gray-900">
+                                CFA {Math.round(viewingDebtOrder.items.reduce((s, it) => s + it.totalPrice, 0)).toLocaleString('fr-FR')}
                               </td>
-                              <td className="p-2.5 text-right text-gray-600">
-                                {Math.round(item.unitPrice).toLocaleString('fr-FR')}
-                              </td>
-                              <td className="p-2.5 text-right font-semibold text-gray-900">
-                                {Math.round(item.totalPrice).toLocaleString('fr-FR')}
-                              </td>
-                              <td className="p-2.5 text-right font-bold text-red-700">
-                                {Math.round(item.unsettledAmount).toLocaleString('fr-FR')}
+                              <td className="p-2.5 text-right text-red-700">
+                                CFA {Math.round(viewingDebtOrder.items.reduce((s, it) => s + it.unsettledAmount, 0)).toLocaleString('fr-FR')}
                               </td>
                             </tr>
-                          ))}
-                        </tbody>
-                        <tfoot className="bg-gray-50/90 font-bold border-t border-gray-200 text-gray-900 sticky bottom-0">
-                          <tr>
-                            <td colSpan={3} className="p-2.5 text-right font-sans">
-                              Total général :
-                            </td>
-                            <td className="p-2.5 text-right text-blue-700">
-                              {viewingDebtOrder.items.reduce((s, it) => s + it.quantity, 0).toLocaleString('fr-FR')}
-                            </td>
-                            <td className="p-2.5"></td>
-                            <td className="p-2.5 text-right text-gray-900">
-                              CFA {Math.round(viewingDebtOrder.items.reduce((s, it) => s + it.totalPrice, 0)).toLocaleString('fr-FR')}
-                            </td>
-                            <td className="p-2.5 text-right text-red-700">
-                              CFA {Math.round(viewingDebtOrder.items.reduce((s, it) => s + it.unsettledAmount, 0)).toLocaleString('fr-FR')}
-                            </td>
-                          </tr>
-                        </tfoot>
-                      </table>
+                          </tfoot>
+                        </table>
+                      </div>
                     </div>
-                  </div>
+
+                    {/* Mobile Cards View */}
+                    <div className="sm:hidden border border-gray-200 rounded-xl overflow-hidden max-h-72 overflow-y-auto divide-y divide-gray-100">
+                      {viewingDebtOrder.items.map((item, itIdx) => (
+                        <div key={itIdx} className="p-3 bg-white flex flex-col gap-1.5 text-xs">
+                          <div className="flex justify-between items-start gap-2">
+                            <div className="font-semibold text-gray-900">{translateProduct(item)}</div>
+                            <span className="font-bold text-gray-900 font-mono shrink-0">{item.quantity.toLocaleString('fr-FR')} pcs</span>
+                          </div>
+                          <div className="flex justify-between items-center text-[11px] text-gray-500">
+                            <span>{translateCategoryFr(item.category)}</span>
+                            <span className="font-mono">P.U: CFA {Math.round(item.unitPrice).toLocaleString('fr-FR')}</span>
+                          </div>
+                          <div className="flex justify-between items-center text-[11px] font-mono pt-1 border-t border-gray-50">
+                            <span className="text-gray-600">Total: CFA {Math.round(item.totalPrice).toLocaleString('fr-FR')}</span>
+                            {item.unsettledAmount !== undefined && (
+                              <span className="text-red-700 font-bold">Reste: CFA {Math.round(item.unsettledAmount).toLocaleString('fr-FR')}</span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                      <div className="p-3 bg-gray-50 border-t border-gray-200 flex justify-between items-center text-xs">
+                        <div>
+                          <span className="text-[10px] text-gray-500 block uppercase font-semibold">Total Pièces</span>
+                          <strong className="text-blue-700 font-mono text-sm">
+                            {viewingDebtOrder.items.reduce((s, it) => s + it.quantity, 0).toLocaleString('fr-FR')} pcs
+                          </strong>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[10px] text-gray-500 block uppercase font-semibold">Reste Dû Total</span>
+                          <strong className="text-red-700 font-mono text-sm">
+                            CFA {Math.round(viewingDebtOrder.items.reduce((s, it) => s + it.unsettledAmount, 0)).toLocaleString('fr-FR')}
+                          </strong>
+                        </div>
+                      </div>
+                    </div>
+                  </>
                 ) : (
                   <div className="p-4 bg-gray-50 rounded-xl border border-gray-100 text-center text-xs text-gray-500">
                     Aucun article détaillé disponible pour cette commande.
@@ -3339,26 +3553,24 @@ export default function CustomerPortal() {
                         </td>
                       </tr>
                       {groupArray.map((item: any, idx: number) => {
-                        const priceData = findPriceItem(item);
-                        const imageUrl = priceData?.['图片'];
+                        const imageUrl = getProductImageUrl(item, prices);
+                        const designation = translateProductToFrench(item, prices);
                         
                         return (
                           <tr key={`${cat.id}-${idx}`} style={{ breakInside: 'avoid', pageBreakInside: 'avoid' }}>
                             <td style={{ border: '1px solid #333', padding: '8px', textAlign: 'center', verticalAlign: 'middle' }}>
-                              {imageUrl ? (
-                                <div style={{ width: '140px', height: '140px', margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#f8f9fa', overflow: 'hidden' }}>
-                                  <img 
-                                    src={imageUrl} 
-                                    alt="" 
-                                    crossOrigin="anonymous"
-                                    style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }} 
-                                    referrerPolicy="no-referrer"
-                                  />
-                                </div>
-                              ) : null}
+                              <div style={{ width: '130px', height: '130px', margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#f8f9fa', borderRadius: '6px', overflow: 'hidden' }}>
+                                <img 
+                                  src={imageUrl} 
+                                  alt={designation} 
+                                  crossOrigin="anonymous"
+                                  style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }} 
+                                  referrerPolicy="no-referrer"
+                                />
+                              </div>
                             </td>
-                            <td style={{ border: '1px solid #333', padding: '8px', textAlign: 'center', verticalAlign: 'middle', fontSize: '14px', textTransform: 'uppercase', fontWeight: 'bold' }}>
-                              {translateProduct(item)}
+                            <td style={{ border: '1px solid #333', padding: '8px 12px', textAlign: 'center', verticalAlign: 'middle', fontSize: '14px', textTransform: 'uppercase', fontWeight: 'bold' }}>
+                              {designation}
                             </td>
                             <td style={{ border: '1px solid #333', padding: '8px', textAlign: 'center', verticalAlign: 'middle', fontSize: '14px' }}>
                               {item.quantity}
@@ -3381,7 +3593,7 @@ export default function CustomerPortal() {
                   Total Général
                 </td>
                 <td style={{ border: '1px solid #333', padding: '10px', textAlign: 'right', fontWeight: 'bold', fontSize: '16px', background: '#f8f9fa' }}>
-                  {Math.round(activePdfOrder.totalAmount || 0).toLocaleString()}
+                  {Math.round(activePdfOrder.totalAmount ?? activePdfOrder.items?.reduce((sum: number, item: any) => sum + (Number(item.totalPrice) || (Number(item.quantity) * Number(item.unitPrice)) || 0), 0) ?? 0).toLocaleString()}
                 </td>
               </tr>
             </tbody>

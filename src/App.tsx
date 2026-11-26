@@ -1,10 +1,13 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { ShoppingCart, User, Package, Plus, Trash2, Save, CheckCircle2, AlertCircle, CheckSquare, Square, ChevronDown, ChevronUp, LogOut, List, ArrowLeft, ChevronRight, Edit2, X, Users, Shield, Printer, Star, FileSpreadsheet, Bell, BellOff, Image as ImageIcon, Loader2, Share2, Download, Eye, Copy, Check, ExternalLink, FileText, Key, EyeOff } from 'lucide-react';
 import html2canvas from 'html2canvas';
-import html2pdf from 'html2pdf.js';
+import { jsPDF } from 'jspdf';
 import * as XLSX from 'xlsx';
 import MaterialConfigurator from './components/MaterialConfigurator';
-import CustomerPortal from './components/CustomerPortal';
+import CustomerPortal, { COMPANY_LOGO_URL } from './components/CustomerPortal';
+import { isCouponMaterial } from './utils/coupon';
+import { translateProductToFrench, findPriceItem as findPriceItemUtil, getFrenchNameFromPrice } from './utils/productTranslation';
+import { getProductImageUrl, preloadImagesForExport } from './utils/productImages';
 import { db, auth, OperationType, handleFirestoreError } from './firebase';
 import { collection, addDoc, getDocs, onSnapshot, query, orderBy, doc, setDoc, getDoc, serverTimestamp, updateDoc, deleteDoc, where } from 'firebase/firestore';
 import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, User as FirebaseUser, updatePassword, reauthenticateWithCredential, EmailAuthProvider } from 'firebase/auth';
@@ -185,18 +188,7 @@ const RemarkImage = ({ imageId, onZoom }: { imageId: string, onZoom: (src: strin
   );
 };
 
-export default function App() {
-  // Check if navigating to customer ordering portal (/client or ?portal=client)
-  const isCustomerPortalRoute = typeof window !== 'undefined' && (
-    window.location.pathname.startsWith('/client') || 
-    window.location.hash.startsWith('#client') ||
-    new URLSearchParams(window.location.search).get('portal') === 'client'
-  );
-
-  if (isCustomerPortalRoute) {
-    return <CustomerPortal />;
-  }
-
+function InternalApp({ onGoToCustomerPortal }: { onGoToCustomerPortal?: () => void }) {
   const [currentView, setCurrentView] = useState<'list' | 'create' | 'detail' | 'users'>('list');
   const [viewingOrder, setViewingOrder] = useState<Order | null>(null);
   const [pdfTargetOrder, setPdfTargetOrder] = useState<any>(null);
@@ -338,8 +330,9 @@ export default function App() {
     element.style.top = '0';
 
     try {
-      // Ensure layout and images have settled
-      await new Promise(r => setTimeout(r, 250));
+      // Preload images into local data URIs so html2canvas renders all images without CORS issues
+      await preloadImagesForExport(element);
+      await new Promise(r => setTimeout(r, 200));
 
       const canvas = await html2canvas(element, {
         scale: 2.5,
@@ -416,7 +409,14 @@ export default function App() {
   };
 
   const handleGenerateOrderPdf = async (customOrder?: any) => {
-    const targetOrder = customOrder || viewingOrder;
+    // Check if customOrder is a genuine Order object (not a React SyntheticEvent or MouseEvent)
+    const isRealOrder = customOrder && 
+      typeof customOrder === 'object' && 
+      !('nativeEvent' in customOrder) && 
+      !('stopPropagation' in customOrder) &&
+      ('_docId' in customOrder || 'items' in customOrder || 'id' in customOrder);
+
+    const targetOrder = isRealOrder ? customOrder : viewingOrder;
     if (!targetOrder) {
       console.error('Missing order to export');
       return;
@@ -433,7 +433,7 @@ export default function App() {
       }
       const element = orderExportRef.current;
       
-      // Temporarily bring element into layout flow for html2pdf container cloning and dimension calculation
+      // Temporarily bring element into layout flow for html2canvas rendering
       const originalDisplay = element.style.display;
       const originalPosition = element.style.position;
       const originalLeft = element.style.left;
@@ -445,84 +445,114 @@ export default function App() {
       element.style.top = '0';
 
       try {
-        // Ensure layout and images have settled before cloning into html2pdf worker
-        await new Promise(r => setTimeout(r, 250));
+        // Preload images into local data URIs so html2canvas renders all images without CORS issues
+        await preloadImagesForExport(element);
+        await new Promise(r => setTimeout(r, 200));
+
+        const canvas = await html2canvas(element, {
+          scale: 2,
+          useCORS: true,
+          allowTaint: true,
+          backgroundColor: '#ffffff',
+          logging: false,
+          scrollY: 0,
+          scrollX: 0
+        });
+
+        element.style.display = originalDisplay;
+        element.style.position = originalPosition;
+        element.style.left = originalLeft;
+        element.style.top = originalTop;
 
         const customerName = targetOrder.customer?.['客户名'] || 'Client';
         const totalAmount = targetOrder.items?.reduce((sum: number, item: any) => sum + (item.totalPrice || 0), 0) || targetOrder.totalAmount || 0;
         const filename = `${customerName}_${Math.round(totalAmount)}.pdf`;
-        
-        const opt = {
-          margin:       [10, 5, 10, 5] as [number, number, number, number],
-          filename:     filename,
-          image:        { type: 'jpeg' as const, quality: 0.98 },
-          html2canvas:  { 
-            scale: 2, 
-            useCORS: true,
-            allowTaint: true,
-            letterRendering: true,
-            logging: false,
-            scrollY: 0,
-            scrollX: 0
-          },
-          jsPDF:        { unit: 'mm', format: 'a4', orientation: 'portrait' as const },
-          pagebreak:    { mode: ['css', 'legacy'], avoid: ['tr', 'h1', 'h2', 'h3'] }
-        };
+
+        const pdf = new jsPDF('p', 'mm', 'a4');
+        const pageWidth = 210;
+        const pageHeight = 297;
+        const marginX = 8;
+        const marginY = 8;
+        const contentWidth = pageWidth - marginX * 2; // 194mm
+        const contentHeight = pageHeight - marginY * 2; // 281mm
+
+        const imgWidth = contentWidth;
+        const imgHeight = (canvas.height * imgWidth) / canvas.width;
+
+        if (imgHeight <= contentHeight) {
+          const imgData = canvas.toDataURL('image/jpeg', 0.95);
+          pdf.addImage(imgData, 'JPEG', marginX, marginY, imgWidth, imgHeight);
+        } else {
+          // Multi-page slicing so long orders don't get squashed or cut off
+          const pageCanvas = document.createElement('canvas');
+          const pageCtx = pageCanvas.getContext('2d');
+          const pxPerMm = canvas.width / imgWidth;
+          const pageHeightPx = Math.floor(contentHeight * pxPerMm);
+
+          let renderedHeight = 0;
+          let pageIndex = 0;
+
+          while (renderedHeight < canvas.height) {
+            if (pageIndex > 0) {
+              pdf.addPage();
+            }
+            const chunkHeight = Math.min(pageHeightPx, canvas.height - renderedHeight);
+            pageCanvas.width = canvas.width;
+            pageCanvas.height = chunkHeight;
+
+            if (pageCtx) {
+              pageCtx.fillStyle = '#ffffff';
+              pageCtx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
+              pageCtx.drawImage(
+                canvas,
+                0, renderedHeight, canvas.width, chunkHeight,
+                0, 0, canvas.width, chunkHeight
+              );
+            }
+
+            const chunkData = pageCanvas.toDataURL('image/jpeg', 0.95);
+            const chunkHeightMm = (chunkHeight * imgWidth) / canvas.width;
+            pdf.addImage(chunkData, 'JPEG', marginX, marginY, imgWidth, chunkHeightMm);
+
+            renderedHeight += chunkHeight;
+            pageIndex++;
+          }
+        }
 
         const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
 
-        const restoreElement = () => {
-          element.style.display = originalDisplay;
-          element.style.position = originalPosition;
-          element.style.left = originalLeft;
-          element.style.top = originalTop;
-          setGeneratingPdf(false);
-          setPdfTargetOrder(null);
-        };
-
         if (isMobile) {
-          // First generate as Blob for preview / share modal on mobile
-          html2pdf().set(opt).from(element).output('blob').then(async (pdfBlob: Blob) => {
-            restoreElement();
+          const pdfBlob = pdf.output('blob');
+          const url = URL.createObjectURL(pdfBlob);
+          setMobilePdfModal({
+            isOpen: true,
+            url,
+            filename,
+            blob: pdfBlob
+          });
 
-            const url = URL.createObjectURL(pdfBlob);
-            setMobilePdfModal({
-              isOpen: true,
-              url,
-              filename,
-              blob: pdfBlob
-            });
-
-            // Try direct native share
-            const file = new File([pdfBlob], filename, { type: 'application/pdf' });
-            if (navigator.canShare && navigator.canShare({ files: [file] })) {
-              try {
-                await navigator.share({
-                  files: [file],
-                  title: filename,
-                  text: `Bon de commande PDF - ${customerName}`
-                });
-              } catch (shareErr) {
-                console.log('Mobile share dismissed', shareErr);
-              }
+          // Try direct native share
+          const file = new File([pdfBlob], filename, { type: 'application/pdf' });
+          if (navigator.canShare && navigator.canShare({ files: [file] })) {
+            try {
+              await navigator.share({
+                files: [file],
+                title: filename,
+                text: `Bon de commande PDF - ${customerName}`
+              });
+            } catch (shareErr) {
+              console.log('Mobile share dismissed', shareErr);
             }
-          }).catch((err: any) => {
-            console.error('Mobile PDF Blob Generation Error:', err);
-            restoreElement();
-            alert(t('PDF生成失败，请重试', 'Échec de la génération du PDF'));
-          });
+          }
         } else {
-          // Desktop - Use standard save
-          html2pdf().set(opt).from(element).save().then(() => {
-            restoreElement();
-          }).catch((err: any) => {
-            console.error('PDF Generation Error:', err);
-            restoreElement();
-            alert(t('PDF生成失败，请重试', 'Échec de la génération du PDF'));
-          });
+          // Desktop - Save PDF directly
+          pdf.save(filename);
         }
+
+        setGeneratingPdf(false);
+        setPdfTargetOrder(null);
       } catch (err: any) {
-        console.error('PDF Generation Setup Error:', err);
+        console.error('PDF Generation Error:', err);
         element.style.display = originalDisplay;
         element.style.position = originalPosition;
         element.style.left = originalLeft;
@@ -582,6 +612,7 @@ export default function App() {
   const [isEditingRemarks, setIsEditingRemarks] = useState(false);
   const [remarksInput, setRemarksInput] = useState('');
   const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
+  const [editingOrder, setEditingOrder] = useState<any | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [isHardDelete, setIsHardDelete] = useState(false);
   const [deleteUserConfirmId, setDeleteUserConfirmId] = useState<string | null>(null);
@@ -722,20 +753,11 @@ export default function App() {
       }
       return item.materialName;
     }
-    
-    // In French mode
-    const priceItem = prices.find(p => p['物料名称'] === item.materialName || p['物料代码'] === item.materialCode);
-    if (priceItem) {
-      const frName = getFrenchName(priceItem);
-      if (frName) return frName;
-    }
-    return item.materialName;
+    return translateProductToFrench(item, prices);
   };
 
   function getFrenchName(p: PriceItem | undefined) {
-    if (!p) return '';
-    // 强制采用 B 列（物料代码）作为第一优先级
-    return p['物料代码'] || p['法语名'] || p['法语名称'] || p['法语'] || p['Désignation'] || p['Designation'] || p['Nom du produit'] || p['Description'] || '';
+    return getFrenchNameFromPrice(p);
   }
 
   const translateStatus = (status: string) => {
@@ -935,78 +957,12 @@ export default function App() {
   };
 
   const findPriceItem = useCallback((item: any) => {
-    if (!item) return undefined;
-    const code = item.materialCode || '';
-    const name = item.materialName || '';
-    const fr = item.frenchName || '';
-    const normCode = (code || '').replace(/（/g, '(').replace(/）/g, ')').replace(/\s+/g, ' ').trim().toLowerCase();
-    const normName = (name || '').replace(/（/g, '(').replace(/）/g, ')').replace(/\s+/g, ' ').trim().toLowerCase();
-    const normFr = (fr || '').replace(/（/g, '(').replace(/）/g, ')').replace(/\s+/g, ' ').trim().toLowerCase();
-
-    return prices.find((p: any) => {
-      const pName = (p['物料名称'] || '').replace(/（/g, '(').replace(/）/g, ')').replace(/\s+/g, ' ').trim().toLowerCase();
-      const pCode = (p['物料代码'] || '').replace(/（/g, '(').replace(/）/g, ')').replace(/\s+/g, ' ').trim().toLowerCase();
-      return (
-        (pName && (pName === normName || pName === normCode || pName === normFr)) ||
-        (pCode && (pCode === normCode || pCode === normName || pCode === normFr))
-      );
-    }) || prices.find((p: any) => {
-      const pName = (p['物料名称'] || '').replace(/（/g, '(').replace(/）/g, ')').replace(/\s+/g, ' ').trim().toLowerCase();
-      return pName && normName && (normName.includes(pName) || pName.includes(normName));
-    });
+    return findPriceItemUtil(item, prices);
   }, [prices]);
 
   const translateProductForPdf = useCallback((item: any) => {
-    if (item?.frenchName && !/[\u4e00-\u9fa5]/.test(item.frenchName)) {
-      return item.frenchName;
-    }
-    const name = item?.materialName || '';
-    const norm = (name || '').replace(/（/g, '(').replace(/）/g, ')').replace(/\s+/g, ' ').trim().toLowerCase();
-    const aliases: Record<string, string> = {
-      '扶手椅子-菱形钢管椅--90': 'CHAISE PIED METAL 01',
-      '扶手椅子/': 'CHAISE PIED METAL 01',
-      '菱格钢管椅': 'CHAISE PIED METAL 01',
-      '0.4升v型口杯': 'TASSE 0.4L V',
-      '0.4lv型口杯': 'TASSE 0.4L V',
-      '0.4升口杯': 'TASSE 0.4L',
-      '0.4l口杯': 'TASSE 0.4L',
-      '0.4升水杯': 'GOBLET 0.4L',
-      '0.4l水杯': 'GOBLET 0.4L',
-      '30l方耳盆': 'BASSINE 30L POIGNEE CARRE',
-      '30l圆耳盆': 'BASSINE POIGNEE CLAIR 30L RONDE',
-      '40l簿塑料盆': 'BASSINE CLAIR 40L LEGER',
-      '20l油壶': 'BIDON 20L',
-      '扁平果盘(大)': 'PANIER PLAT GRAND',
-      '扁平果盘(中)': 'PANIER PLAT MID',
-      '扁平果盘(小)': 'PANIER PLAT PETIT',
-      '套盆a/': 'BOL A',
-      '套盆a+b+c': 'BOL A+B+C',
-      '凳子/ 47高': 'TABOURET 47CM',
-      '不锈钢水塔 1000l': 'RÉSERVOIR INOX 1000L',
-      '不锈钢水塔 2000l': 'RÉSERVOIR INOX 2000L',
-      '过滤器 3pouce': 'FILTRE 3 POUCES',
-      '滴灌带 drip tape type 200': 'BANDE GOUTTE-À-GOUTTE TYPE 200',
-      '勺子': 'LOUCHE',
-      '穆斯林椅子': 'CHAISE MUSULMAN',
-      '15l厚盆': 'BASSINE 15L NOIR LOURD'
-    };
-    if (aliases[norm]) return aliases[norm];
-    const priceItem = findPriceItem(item);
-    if (priceItem) {
-      const fr = getFrenchName(priceItem);
-      if (fr) return fr;
-    }
-    if (/[\u4e00-\u9fa5]/.test(name)) {
-      if (name.includes('密胺餐盘')) return `ASSIETTE MÉLAMINE ${name.replace(/密胺餐盘/, '').trim()}`;
-      if (name.includes('盆')) return `BASSINE ${name.replace(/盆/, '').trim()}`.trim();
-      if (name.includes('桶')) return `SEAU ${name.replace(/桶/, '').trim()}`.trim();
-      if (name.includes('壶')) return `SATALAS / BIDON ${name.replace(/壶/, '').trim()}`.trim();
-      if (name.includes('杯')) return `GOBLET ${name.replace(/杯/, '').trim()}`.trim();
-      if (name.includes('椅')) return `CHAISE ${name.replace(/椅/, '').trim()}`.trim();
-      if (name.includes('凳')) return `TABOURET ${name.replace(/凳/, '').trim()}`.trim();
-    }
-    return item?.frenchName || item?.materialCode || item?.materialName || '-';
-  }, [findPriceItem, prices]);
+    return translateProductToFrench(item, prices);
+  }, [prices]);
 
   const buildOrderFromDebt = useCallback((d: DebtItem): any => {
     const matched = orders.find(o => o.id === d.orderNo || (o._docId && o._docId === d.orderNo));
@@ -1128,6 +1084,7 @@ export default function App() {
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
 
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -1207,6 +1164,21 @@ export default function App() {
   
   const [editableCustomer, setEditableCustomer] = useState<Partial<Customer> | null>(null);
   const [isCustomerNoteManuallyEdited, setIsCustomerNoteManuallyEdited] = useState(false);
+  const customerDropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (customerDropdownRef.current && !customerDropdownRef.current.contains(e.target as Node)) {
+        setIsCustomerDropdownOpen(false);
+      }
+    };
+    if (isCustomerDropdownOpen) {
+      document.addEventListener('mousedown', handleOutsideClick);
+    }
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+    };
+  }, [isCustomerDropdownOpen]);
   
   const [currentStep, setCurrentStep] = useState<number>(1);
   const [selectedCategory, setSelectedCategory] = useState<string>('盆系列');
@@ -1243,6 +1215,7 @@ export default function App() {
 
   const resetForm = useCallback(() => {
     setEditingOrderId(null);
+    setEditingOrder(null);
     setEditableCustomer(null);
     setSelectedCustomerIndex('');
     setCustomerSearchQuery('');
@@ -1341,6 +1314,7 @@ export default function App() {
 
   const handleEditOrder = (order: any) => {
     setEditingOrderId(order._docId);
+    setEditingOrder(order);
     setEditableCustomer(order.customer);
     setIsCustomerNoteManuallyEdited(true);
     setSelectedCustomerIndex('');
@@ -1390,8 +1364,11 @@ export default function App() {
     } else {
       const cust = idxStr !== '' ? customers[Number(idxStr)] : null;
       if (cust) {
+        const custName = (cust['客户名'] || cust['客户名称'] || '').trim();
         setEditableCustomer({
           ...cust,
+          '客户名': custName,
+          '客户名称': custName,
           '备注': cust['备注'] || ''
         });
         setCustAccountField(cust['客户账号'] || '');
@@ -1422,6 +1399,27 @@ export default function App() {
         alert(t('权限不足：您只能修改自己名下的客户账号密码', 'Vous ne pouvez modifier que les identifiants de vos propres clients'));
         return;
       }
+    }
+
+    const targetAccount = custAccountField.trim().toLowerCase();
+    if (!targetAccount) {
+      alert(t('账号不能为空，请输入有效账号', 'L\'identifiant ne peut pas être vide'));
+      return;
+    }
+    const duplicate = customers.find(c => {
+      const cCode = (c['客户代码'] || '').trim();
+      const cName = (c['客户名'] || '').trim();
+      const isCurrent = (customerCode && cCode === customerCode) || (customerName && cName === customerName);
+      if (isCurrent) return false;
+      const cAcc = (c['客户账号'] || '').trim().toLowerCase();
+      return cAcc && cAcc === targetAccount;
+    });
+    if (duplicate) {
+      alert(t(
+        `账号冲突：账号 "${custAccountField}" 已被客户【${duplicate['客户名'] || duplicate['客户代码']}】占用，不同客户不能使用相同账号！`,
+        `Cet identifiant est déjà utilisé par le client "${duplicate['客户名'] || duplicate['客户代码']}". Veuillez en choisir un autre.`
+      ));
+      return;
     }
 
     setSavingCustomerCredentials(true);
@@ -1499,6 +1497,27 @@ export default function App() {
         alert(t('权限不足：您只能修改自己名下的客户账号密码', 'Vous ne pouvez modifier que les identifiants de vos propres clients'));
         return;
       }
+    }
+
+    const targetAccount = credEditAccount.trim().toLowerCase();
+    if (!targetAccount) {
+      alert(t('账号不能为空，请输入有效账号', 'L\'identifiant ne peut pas être vide'));
+      return;
+    }
+    const duplicate = customers.find(c => {
+      const cCode = (c['客户代码'] || '').trim();
+      const cName = (c['客户名'] || '').trim();
+      const isCurrent = (code && cCode === code) || (name && cName === name);
+      if (isCurrent) return false;
+      const cAcc = (c['客户账号'] || '').trim().toLowerCase();
+      return cAcc && cAcc === targetAccount;
+    });
+    if (duplicate) {
+      alert(t(
+        `账号冲突：账号 "${credEditAccount}" 已被客户【${duplicate['客户名'] || duplicate['客户代码']}】占用，不同客户不能使用相同账号！`,
+        `Cet identifiant est déjà utilisé par le client "${duplicate['客户名'] || duplicate['客户代码']}". Veuillez en choisir un autre.`
+      ));
+      return;
     }
 
     setSavingCredRow(true);
@@ -1632,9 +1651,17 @@ export default function App() {
           const cachedProfile = localStorage.getItem(`user_profile_${user.uid}`);
           if (cachedProfile) {
             const parsed = JSON.parse(cachedProfile);
-            if (parsed.role) setUserRole(parsed.role);
-            if (parsed.username) setUserName(parsed.username);
-            if (parsed.role === '助销') setLoginLanguage('fr');
+            if (parsed.role === 'pending') {
+              localStorage.removeItem(`user_profile_${user.uid}`);
+              signOut(auth);
+              setUserRole(null);
+              setUserName(null);
+              setLoginError(t('该账号正在等待审核，请联系管理员分配权限', 'Ce compte est en attente de validation'));
+            } else {
+              if (parsed.role) setUserRole(parsed.role);
+              if (parsed.username) setUserName(parsed.username);
+              if (parsed.role === '助销') setLoginLanguage('fr');
+            }
           }
         } catch (e) {}
 
@@ -1642,6 +1669,16 @@ export default function App() {
         unsubUserDoc = onSnapshot(userRef, (docSnap) => {
           if (docSnap.exists()) {
             const userData = docSnap.data();
+            if (userData.role === 'pending') {
+              try {
+                localStorage.removeItem(`user_profile_${user.uid}`);
+              } catch (e) {}
+              signOut(auth);
+              setUserRole(null);
+              setUserName(null);
+              setLoginError(t('该账号正在等待审核，请联系管理员分配权限', 'Ce compte est en attente de validation'));
+              return;
+            }
             setUserRole(userData.role);
             setUserName(userData.username);
             try {
@@ -1656,8 +1693,10 @@ export default function App() {
               setUserRole('admin');
               setUserName(emailName);
             } else {
-              setUserRole('pending');
+              signOut(auth);
+              setUserRole(null);
               setUserName(null);
+              setLoginError(t('该账号未分配角色权限，请联系管理员', 'Ce compte n\'a pas de rôle assigné'));
             }
           }
         }, (err) => {
@@ -1673,6 +1712,13 @@ export default function App() {
             if (cachedProfile) {
               const parsed = JSON.parse(cachedProfile);
               if (parsed.role) {
+                if (parsed.role === 'pending') {
+                  signOut(auth);
+                  setUserRole(null);
+                  setUserName(null);
+                  setLoginError(t('该账号正在等待审核，请联系管理员分配权限', 'Ce compte est en attente de validation'));
+                  return;
+                }
                 setUserRole(parsed.role);
                 setUserName(parsed.username);
                 if (parsed.role === '助销') setLoginLanguage('fr');
@@ -1692,6 +1738,13 @@ export default function App() {
                 const list = JSON.parse(cached);
                 const found = list.find((u: any) => u.username === emailName);
                 if (found && found.role) {
+                  if (found.role === 'pending') {
+                    signOut(auth);
+                    setUserRole(null);
+                    setUserName(null);
+                    setLoginError(t('该账号正在等待审核，请联系管理员分配权限', 'Ce compte est en attente de validation'));
+                    return;
+                  }
                   setUserRole(found.role);
                   setUserName(found.username);
                   if (found.role === '助销') setLoginLanguage('fr');
@@ -1699,8 +1752,10 @@ export default function App() {
                 }
               }
             } catch (e) {}
-            setUserRole(prev => prev || 'pending');
-            setUserName(prev => prev || emailName);
+            signOut(auth);
+            setUserRole(null);
+            setUserName(null);
+            setLoginError(t('该账号未分配角色权限，请联系管理员', 'Ce compte n\'a pas de rôle assigné'));
           }
         });
       } else {
@@ -1894,24 +1949,37 @@ export default function App() {
     const fetchData = async () => {
       try {
         const [custRes, invRes, priceRes, debtsRes] = await Promise.all([
-          fetch('/api/customers'),
-          fetch('/api/inventory'),
-          fetch('/api/prices'),
-          fetch('/api/debts').catch(err => {
-            console.error('Failed to fetch debts:', err);
-            return null;
-          })
+          fetch('/api/customers').catch(e => { console.warn('Customers fetch failed:', e); return null; }),
+          fetch('/api/inventory').catch(e => { console.warn('Inventory fetch failed:', e); return null; }),
+          fetch('/api/prices').catch(e => { console.warn('Prices fetch failed:', e); return null; }),
+          fetch('/api/debts').catch(e => { console.warn('Debts fetch failed:', e); return null; })
         ]);
         
-        if (!custRes.ok || !invRes.ok || !priceRes.ok) {
-          throw new Error('Failed to fetch data');
+        if (custRes && custRes.ok) {
+          const custData = await custRes.json();
+          if (Array.isArray(custData)) {
+            const normalized = custData.map(c => {
+              const name = (c['客户名'] || c['客户名称'] || '').trim();
+              return {
+                ...c,
+                '客户名': name,
+                '客户名称': name
+              };
+            });
+            setCustomers(normalized);
+          }
         }
 
-        setCustomers(await custRes.json());
-        const invResult = await invRes.json();
-        setInventory(invResult.data);
-        setPrices(await priceRes.json());
-        setInventoryUpdateTime(invResult.lastChanged);
+        if (invRes && invRes.ok) {
+          const invResult = await invRes.json();
+          if (invResult?.data && Array.isArray(invResult.data)) setInventory(invResult.data);
+          if (invResult?.lastChanged) setInventoryUpdateTime(invResult.lastChanged);
+        }
+
+        if (priceRes && priceRes.ok) {
+          const priceData = await priceRes.json();
+          if (Array.isArray(priceData)) setPrices(priceData);
+        }
 
         if (debtsRes && debtsRes.ok) {
           try {
@@ -1922,8 +1990,7 @@ export default function App() {
           }
         }
       } catch (err) {
-        setErrorMsg('数据加载失败，请刷新页面重试');
-        console.error(err);
+        console.error('Data loading error:', err);
       } finally {
         setLoading(false);
       }
@@ -1980,6 +2047,16 @@ export default function App() {
       return s1 === my || s2 === my || o.authorUid === currentUser?.uid;
     }).length;
   }, [orders, userRole, userName, currentUser]);
+
+  const pendingFinanceCount = useMemo(() => {
+    if (userRole !== '财务' && userRole !== 'admin') return 0;
+    return orders.filter(o => o.status === '助销已确认').length;
+  }, [orders, userRole]);
+
+  const pendingAssistantCount = useMemo(() => {
+    if (userRole !== '助销' && userRole !== 'admin') return 0;
+    return orders.filter(o => o.status === '新建').length;
+  }, [orders, userRole]);
 
   const uniqueSales = useMemo(() => {
     const sales = new Set<string>();
@@ -2091,22 +2168,84 @@ export default function App() {
       return matchSales && matchOrderId && matchCustomerName;
     });
 
-    // 销售界面：当客户新建订单时，订单号默认为new order，并在销售界面置顶显示
-    return list.slice().sort((a, b) => {
-      const isTopOrder = (order: any) => {
-        const idLower = (order.id || '').trim().toLowerCase();
-        return idLower === 'new order' || (order.createdByCustomer && order.status === '待销售审核');
-      };
-      const aTop = isTopOrder(a);
-      const bTop = isTopOrder(b);
-      if (aTop && !bTop) return -1;
-      if (!aTop && bTop) return 1;
+    // 智能角色待办优先级排序：将当前角色需要处理/确认的订单优先置顶
+    const getOrderPriority = (order: any, role: string) => {
+      const idLower = (order.id || '').trim().toLowerCase();
+      if (idLower === 'new order') return 0;
 
-      const aTime = a.createdAt?.seconds ? a.createdAt.seconds * 1000 : (a.createdAt?.toDate ? a.createdAt.toDate().getTime() : 0);
-      const bTime = b.createdAt?.seconds ? b.createdAt.seconds * 1000 : (b.createdAt?.toDate ? b.createdAt.toDate().getTime() : 0);
+      if (role === '财务') {
+        // 第一优先级：待财务确认处理（助销已确认）置顶
+        if (order.status === '助销已确认') return 1;
+        // 第二优先级：财务已确认，备货、叫车流转中
+        if (['财务已确认', '已通知备货', '已叫车'].includes(order.status)) return 2;
+        // 第三优先级：已发货（已完成归档）
+        if (order.status === '已发货') return 3;
+        return 4;
+      }
+
+      if (role === '助销') {
+        // 第一优先级：待助销确认处理（新建）置顶
+        if (order.status === '新建') return 1;
+        // 第二优先级：后续流转中订单
+        if (['助销已确认', '财务已确认', '已通知备货', '已叫车'].includes(order.status)) return 2;
+        // 第三优先级：已发货
+        if (order.status === '已发货') return 3;
+        return 4;
+      }
+
+      if (role === '销售') {
+        // 第一优先级：客户自助新建订单等待销售审核
+        if (order.createdByCustomer && order.status === '待销售审核') return 1;
+        if (order.status === '待销售审核') return 1;
+        // 第二优先级：正常执行中的订单
+        if (['新建', '助销已确认', '财务已确认', '已通知备货', '已叫车'].includes(order.status)) return 2;
+        // 第三优先级：已发货
+        if (order.status === '已发货') return 3;
+        return 4;
+      }
+
+      if (role === '仓管') {
+        // 第一优先级：仓库待备货、待叫车、待发货订单置顶
+        if (['财务已确认', '已通知备货', '已叫车'].includes(order.status)) return 1;
+        // 第二优先级：已发货
+        if (order.status === '已发货') return 2;
+        return 3;
+      }
+
+      if (role === 'admin') {
+        // 管理员按业务待办顺序分层
+        if (order.status === '待销售审核' || (order.createdByCustomer && order.status === '待销售审核')) return 1;
+        if (order.status === '新建') return 2;
+        if (order.status === '助销已确认') return 3;
+        if (['财务已确认', '已通知备货', '已叫车'].includes(order.status)) return 4;
+        if (order.status === '已发货') return 5;
+        return 6;
+      }
+
+      return 10;
+    };
+
+    return list.slice().sort((a, b) => {
+      const pA = getOrderPriority(a, userRole);
+      const pB = getOrderPriority(b, userRole);
+      if (pA !== pB) return pA - pB;
+
+      const getOrderTime = (order: any) => {
+        if (order.createdAt?.seconds) return order.createdAt.seconds * 1000;
+        if (order.createdAt?.toDate) return order.createdAt.toDate().getTime();
+        if (typeof order.createdAt === 'string') {
+          const t = new Date(order.createdAt).getTime();
+          if (!isNaN(t)) return t;
+        }
+        if (typeof order.createdAt === 'number') return order.createdAt;
+        return 0;
+      };
+
+      const aTime = getOrderTime(a);
+      const bTime = getOrderTime(b);
       return bTime - aTime;
     });
-  }, [visibleOrders, salesFilter, orderIdFilter, customerNameFilter]);
+  }, [visibleOrders, salesFilter, orderIdFilter, customerNameFilter, userRole]);
 
   const todayConsumption = useMemo(() => {
     const now = new Date();
@@ -2139,8 +2278,51 @@ export default function App() {
     return Math.max(0, staticStock - consumed);
   }, [todayConsumption]);
 
+  const currentEditingOrder = useMemo(() => {
+    if (!editingOrderId) return null;
+    return editingOrder || orders.find(o => o._docId === editingOrderId) || null;
+  }, [editingOrderId, editingOrder, orders]);
+
+  // Is editing an order placed by customer (or order in '待销售审核')
+  const isReviewingCustomerOrder = useMemo(() => {
+    if (!currentEditingOrder) return false;
+    return Boolean(
+      currentEditingOrder.createdByCustomer ||
+      currentEditingOrder.status === '待销售审核' ||
+      (currentEditingOrder.id || '').trim().toLowerCase() === 'new order'
+    );
+  }, [currentEditingOrder]);
+
+  // Can show coupon: ONLY when reviewing/editing customer's self-order, or if order already has coupon items
+  const canShowCoupon = useMemo(() => {
+    if (isReviewingCustomerOrder) return true;
+    if (currentEditingOrder?.items?.some((it: any) => isCouponMaterial(it))) return true;
+    const hasDraftCoupon = Object.values(draftOrderItems).flat().some(it => isCouponMaterial(it));
+    if (hasDraftCoupon) return true;
+    return false;
+  }, [isReviewingCustomerOrder, currentEditingOrder, draftOrderItems]);
+
+  useEffect(() => {
+    if (!canShowCoupon && selectedCategory === '优惠券') {
+      setSelectedCategory('盆系列');
+    }
+  }, [canShowCoupon, selectedCategory]);
+
   const filteredMaterials = useMemo(() => {
     return availableMaterials.filter(m => {
+      const isCoupon = isCouponMaterial(m);
+
+      // Rule 1: Strictly hide coupon materials if canShowCoupon is false
+      if (!canShowCoupon && isCoupon) return false;
+
+      // Rule 2: If category is '优惠券'
+      if (selectedCategory === '优惠券') {
+        return isCoupon;
+      }
+
+      // Rule 3: For other categories, prevent coupon materials from leaking in
+      if (isCoupon) return false;
+
       if (selectedCategory === '全部') return true;
       const name = m['物料名称'] || '';
       
@@ -2158,7 +2340,7 @@ export default function App() {
       }
       return true;
     });
-  }, [availableMaterials, selectedCategory]);
+  }, [availableMaterials, selectedCategory, canShowCoupon]);
 
   const getMaterialTotalInventory = useCallback((materialName: string) => {
     return inventory
@@ -2171,10 +2353,16 @@ export default function App() {
   }, [inventory, getRealTimeStockCount]);
 
   const handleMaterialItemsChange = useCallback((materialCode: string, items: OrderItem[]) => {
-    setDraftOrderItems(prev => ({
-      ...prev,
-      [materialCode]: items
-    }));
+    setDraftOrderItems(prev => {
+      const current = prev[materialCode] || [];
+      if (current.length === 0 && items.length === 0) {
+        return prev;
+      }
+      return {
+        ...prev,
+        [materialCode]: items
+      };
+    });
   }, []);
 
   const orderItems = useMemo(() => Object.values(draftOrderItems).flat(), [draftOrderItems]);
@@ -2485,6 +2673,10 @@ export default function App() {
         salespersonName: userName || ''
       };
 
+      if (currentEditingOrder?.createdByCustomer) {
+        orderData.createdByCustomer = true;
+      }
+
       if (editingOrderId) {
         await updateDoc(doc(db, 'orders', editingOrderId), orderData);
         setSuccessMsg('订单更新成功！');
@@ -2607,25 +2799,61 @@ export default function App() {
     }
   };
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isLoggingIn) return;
     setLoginError('');
-    const cleanUsername = loginUsername.trim();
+
+    // Fallback to FormData in case tablet browser autofill populated inputs without firing onChange
+    const formData = new FormData(e.currentTarget);
+    const rawUsername = (loginUsername || String(formData.get('username') || '')).trim();
+    const rawPassword = loginPassword || String(formData.get('password') || '');
+
+    if (!rawUsername) {
+      setLoginError(t('请选择或输入用户名', 'Veuillez sélectionner ou saisir votre nom d\'utilisateur'));
+      return;
+    }
+    if (!rawPassword) {
+      setLoginError(t('请输入密码', 'Veuillez saisir votre mot de passe'));
+      return;
+    }
+
+    // Resolve canonical casing against known publicUsers (protects against tablet auto-capitalization)
+    const matchedPublicUser = publicUsers.find(
+      u => u.username.trim().toLowerCase() === rawUsername.toLowerCase()
+    );
+    const cleanUsername = matchedPublicUser ? matchedPublicUser.username.trim() : rawUsername;
+    const cleanUsernameLower = cleanUsername.toLowerCase();
     const email = `${cleanUsername}@sheetorder.local`;
 
+    const withTimeout = <T,>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> =>
+      Promise.race([
+        promise,
+        new Promise<T>((_, reject) =>
+          setTimeout(() => reject(new Error(timeoutMessage)), ms)
+        )
+      ]);
+
+    setIsLoggingIn(true);
     try {
-      // 1. Try querying Firestore for user details, but handle quota/network errors gracefully
+      // 1. Try querying Firestore for user details with a timeout so slow tablet networks never hang silently
       let userDocData: any = null;
       let isFirestoreBlocked = false;
 
       try {
         const q = query(collection(db, 'users'), where('username', '==', cleanUsername));
-        const querySnap = await getDocs(q);
+        const querySnap = await withTimeout(getDocs(q), 6000, 'FIRESTORE_TIMEOUT');
         if (!querySnap.empty) {
           userDocData = querySnap.docs[0].data();
+        } else if (cleanUsername !== cleanUsernameLower) {
+          const qLower = query(collection(db, 'users'), where('username', '==', cleanUsernameLower));
+          const lowerSnap = await withTimeout(getDocs(qLower), 4000, 'FIRESTORE_TIMEOUT');
+          if (!lowerSnap.empty) {
+            userDocData = lowerSnap.docs[0].data();
+          }
         }
       } catch (fErr: any) {
-        console.warn('Firestore query failed during login (falling back to Auth directly):', fErr);
+        console.warn('Firestore query failed or timed out during login (falling back to Auth directly):', fErr);
         isFirestoreBlocked = true;
         if (fErr.message && (fErr.message.includes('Quota') || fErr.message.includes('quota'))) {
           setQuotaExceeded(true);
@@ -2633,7 +2861,7 @@ export default function App() {
       }
 
       // Check maintenance block
-      const isLoggingInAsAdmin = cleanUsername === 'admin' || cleanUsername === 'admin123' || (userDocData && userDocData.role === 'admin');
+      const isLoggingInAsAdmin = cleanUsernameLower === 'admin' || cleanUsernameLower === 'admin123' || (userDocData && userDocData.role === 'admin');
       if (maintenanceMode && !isLoggingInAsAdmin) {
         setLoginError(' é̙͍͇̕ç͠_̭̖d̲̱_̝̀p͕̱_̧d̗̹v̸̰_̶̮m̝̣_̷͓x̗͟9龘爨灪 [SYSTEM_MAINTENANCE_ERROR_503_ILLEGAL_ACCESS_DENIED_0x80244007]');
         return;
@@ -2641,14 +2869,19 @@ export default function App() {
 
       // Special check for bootstrap admin if it doesn't exist in Firestore yet
       if (!userDocData && !isFirestoreBlocked && (
-        (cleanUsername === 'admin' && loginPassword === 'admin123') ||
-        (cleanUsername === 'admin123' && loginPassword === 'admin123')
+        (cleanUsernameLower === 'admin' && rawPassword === 'admin123') ||
+        (cleanUsernameLower === 'admin123' && rawPassword === 'admin123')
       )) {
+        const adminEmail = `${cleanUsernameLower}@sheetorder.local`;
         try {
-          const cred = await createUserWithEmailAndPassword(auth, email, "SheetOrderAuthSecurePassword789!");
+          const cred = await withTimeout(
+            createUserWithEmailAndPassword(auth, adminEmail, "SheetOrderAuthSecurePassword789!"),
+            15000,
+            'AUTH_TIMEOUT'
+          );
           try {
             await setDoc(doc(db, 'users', cred.user.uid), {
-              username: cleanUsername,
+              username: cleanUsernameLower,
               role: 'admin',
               password: 'admin123',
               createdAt: serverTimestamp()
@@ -2657,26 +2890,34 @@ export default function App() {
           return;
         } catch (createErr: any) {
           if (createErr.code === 'auth/email-already-in-use') {
-            await signInWithEmailAndPassword(auth, email, "SheetOrderAuthSecurePassword789!");
+            await withTimeout(
+              signInWithEmailAndPassword(auth, adminEmail, "SheetOrderAuthSecurePassword789!"),
+              15000,
+              'AUTH_TIMEOUT'
+            );
             return;
           }
         }
       }
 
       // If userDocData was retrieved and has a password stored, verify password against Firestore record
-      if (userDocData && userDocData.password && userDocData.password !== loginPassword) {
-        setLoginError('用户名或密码错误');
+      if (userDocData && userDocData.password && userDocData.password !== rawPassword) {
+        setLoginError(t('用户名或密码错误', 'Nom d\'utilisateur ou mot de passe incorrect'));
         return;
       }
 
       // If Firestore query succeeded and returned no employee user, check if this is a customer account!
-      if (!isFirestoreBlocked && !userDocData && cleanUsername !== 'admin' && cleanUsername !== 'admin123') {
+      if (!isFirestoreBlocked && !userDocData && cleanUsernameLower !== 'admin' && cleanUsernameLower !== 'admin123') {
         try {
-          const custRes = await fetch('/api/customer/login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ account: cleanUsername, password: loginPassword })
-          });
+          const custRes = await withTimeout(
+            fetch('/api/customer/login', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ account: cleanUsername, password: rawPassword })
+            }),
+            8000,
+            'CUSTOMER_LOGIN_TIMEOUT'
+          );
           const custData = await custRes.json();
           if (custRes.ok && custData.success && custData.customer) {
             localStorage.setItem('ttp_client_session', JSON.stringify(custData.customer));
@@ -2685,41 +2926,56 @@ export default function App() {
           }
         } catch (e) {}
 
-        setLoginError('用户名或密码错误');
+        setLoginError(t('用户名或密码错误', 'Nom d\'utilisateur ou mot de passe incorrect'));
         return;
       }
 
       // Authenticate via Firebase Auth
+      const authEmail = userDocData?.username ? `${userDocData.username}@sheetorder.local` : email;
       try {
         // Try standard constant password first (ideal case)
-        await signInWithEmailAndPassword(auth, email, "SheetOrderAuthSecurePassword789!");
+        await withTimeout(
+          signInWithEmailAndPassword(auth, authEmail, "SheetOrderAuthSecurePassword789!"),
+          15000,
+          'AUTH_TIMEOUT'
+        );
       } catch (authErr: any) {
         if (authErr.code === 'auth/invalid-credential' || authErr.code === 'auth/wrong-password') {
           // If custom password was used during creation
-          await signInWithEmailAndPassword(auth, email, loginPassword);
+          await withTimeout(
+            signInWithEmailAndPassword(auth, authEmail, rawPassword),
+            15000,
+            'AUTH_TIMEOUT'
+          );
           if (auth.currentUser) {
             try {
               await updatePassword(auth.currentUser, "SheetOrderAuthSecurePassword789!");
             } catch (pErr) {}
           }
         } else if (authErr.code === 'auth/user-not-found') {
-          setLoginError('用户名或密码错误');
+          setLoginError(t('用户名或密码错误', 'Nom d\'utilisateur ou mot de passe incorrect'));
           return;
         } else {
           throw authErr;
         }
       }
     } catch (err: any) {
-      if (err.code === 'auth/operation-not-allowed') {
+      if (err.message === 'AUTH_TIMEOUT') {
+        setLoginError(t('登录请求超时，请检查平板网络连接后重试', 'Délai de connexion dépassé. Vérifiez votre connexion réseau et réessayez.'));
+      } else if (err.code === 'auth/operation-not-allowed') {
         setLoginError('请在 Firebase 控制台启用 "电子邮件/密码" 登录方式！');
       } else if (err.code === 'auth/invalid-credential' || err.code === 'auth/wrong-password' || err.code === 'auth/user-not-found') {
-        setLoginError('用户名或密码错误');
+        setLoginError(t('用户名或密码错误', 'Nom d\'utilisateur ou mot de passe incorrect'));
+      } else if (err.code === 'auth/network-request-failed') {
+        setLoginError(t('网络连接失败，请检查网络或代理设置后重试', 'Erreur réseau. Veuillez vérifier votre connexion Internet.'));
       } else if (err.message && (err.message.includes('Quota') || err.message.includes('quota'))) {
         setQuotaExceeded(true);
         setLoginError('数据库配额超限，请点击上方提示升级配额或稍后再试。');
       } else {
-        setLoginError('登录失败: ' + err.message);
+        setLoginError(t('登录失败: ', 'Échec de connexion : ') + (err.message || String(err)));
       }
+    } finally {
+      setIsLoggingIn(false);
     }
   };
 
@@ -2802,21 +3058,17 @@ export default function App() {
     );
   }
 
-  if (!currentUser) {
-    const rolesOrder = ['admin', '销售', '财务', '助销', '仓管', 'pending'];
-    const roles = Array.from(new Set(publicUsers.map(u => u.role))).filter(Boolean).sort((a, b) => {
-      const idxA = rolesOrder.indexOf(a as string);
-      const idxB = rolesOrder.indexOf(b as string);
-      return (idxA > -1 ? idxA : 99) - (idxB > -1 ? idxB : 99);
-    });
+  if (!currentUser || userRole === 'pending') {
+    const selectableUsers = publicUsers.filter(u => u.role !== 'admin' && u.role !== 'pending');
 
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center relative py-12 px-4" style={{backgroundColor: 'var(--bg)'}}>
-        <div className="absolute top-4 right-4 flex gap-2">
-          <button type="button" onClick={() => setLoginLanguage('zh')} className={`px-3 py-1 text-xs rounded border transition-colors ${loginLanguage === 'zh' ? 'bg-blue-100 border-blue-200 text-blue-700 font-medium' : 'bg-white border-gray-200 text-gray-500 hover:bg-gray-50'}`}>中文</button>
-          <button type="button" onClick={() => setLoginLanguage('fr')} className={`px-3 py-1 text-xs rounded border transition-colors ${loginLanguage === 'fr' ? 'bg-blue-100 border-blue-200 text-blue-700 font-medium' : 'bg-white border-gray-200 text-gray-500 hover:bg-gray-50'}`}>Français</button>
+      <div className="w-full flex-1 min-h-screen overflow-y-auto flex flex-col items-center relative py-12 px-4" style={{backgroundColor: 'var(--bg)'}}>
+        <div className="absolute top-4 right-4 flex gap-2 z-10">
+          <button type="button" onClick={() => setLoginLanguage('zh')} className={`px-3 py-1 text-xs rounded border transition-colors touch-manipulation ${loginLanguage === 'zh' ? 'bg-blue-100 border-blue-200 text-blue-700 font-medium' : 'bg-white border-gray-200 text-gray-500 hover:bg-gray-50'}`}>中文</button>
+          <button type="button" onClick={() => setLoginLanguage('fr')} className={`px-3 py-1 text-xs rounded border transition-colors touch-manipulation ${loginLanguage === 'fr' ? 'bg-blue-100 border-blue-200 text-blue-700 font-medium' : 'bg-white border-gray-200 text-gray-500 hover:bg-gray-50'}`}>Français</button>
         </div>
         
+        <div className="w-full max-w-md my-auto flex flex-col items-center">
         {quotaExceeded && (
           <div className="mb-4 p-4 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 shadow-sm max-w-md w-full">
             <div className="flex items-start gap-3">
@@ -2848,13 +3100,29 @@ export default function App() {
         )}
 
         <div className="bg-white p-8 rounded-xl shadow-sm border border-gray-200 text-center max-w-md w-full relative mt-4">
-          <ShoppingCart className="w-12 h-12 text-blue-600 mx-auto mb-4" />
+          <div className="w-24 h-24 rounded-2xl flex items-center justify-center mx-auto mb-4 shadow-sm overflow-hidden bg-white border border-gray-100 p-0">
+            <img 
+              src={COMPANY_LOGO_URL} 
+              alt="Logo" 
+              className="w-full h-full object-cover"
+              onError={(e) => {
+                const target = e.currentTarget;
+                target.style.display = 'none';
+                const parent = target.parentElement;
+                if (parent) {
+                  const fallback = parent.querySelector('.logo-fallback');
+                  if (fallback) (fallback as HTMLElement).style.display = 'block';
+                }
+              }}
+            />
+            <ShoppingCart className="w-8 h-8 text-blue-600 logo-fallback hidden" />
+          </div>
           <h1 className="text-2xl font-bold text-gray-900 mb-2">TTP order management</h1>
           <p className="text-gray-500 mb-6">{t('请输入您的账号密码登录', 'Veuillez entrer votre compte et mot de passe pour vous connecter')}</p>
           
-          <form onSubmit={handleLogin} className="space-y-4 text-left">
+          <form onSubmit={handleLogin} noValidate className="space-y-4 text-left">
             {loginError && (
-              <div className="bg-red-50 text-red-600 p-3 rounded-lg text-sm flex items-start gap-2">
+              <div className="bg-red-50 border border-red-200 text-red-600 p-3 rounded-lg text-sm flex items-start gap-2">
                 <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
                 <span>{loginError}</span>
               </div>
@@ -2865,32 +3133,45 @@ export default function App() {
                 <label className="block text-sm font-medium text-gray-700">{t('用户名', 'Nom d\'utilisateur')}</label>
                 <button 
                   type="button" 
-                  onClick={() => setIsManualLogin(!isManualLogin)} 
-                  className="text-xs text-gray-400 hover:text-blue-600 transition-colors"
+                  onClick={() => {
+                    setIsManualLogin(!isManualLogin);
+                    setLoginError('');
+                  }} 
+                  className="text-xs text-gray-400 hover:text-blue-600 transition-colors py-1 px-2 -mr-2 touch-manipulation"
                 >
                   {isManualLogin ? t('返回选择', 'Retour au choix') : t('手工输入', 'Saisie manuelle')}
                 </button>
               </div>
               
-              {isManualLogin || publicUsers.length === 0 ? (
+              {isManualLogin || selectableUsers.length === 0 ? (
                 <input 
                   type="text" 
-                  required 
-                  className="theme-input w-full" 
+                  name="username"
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className="theme-input w-full text-base sm:text-sm" 
                   value={loginUsername} 
-                  onChange={e => setLoginUsername(e.target.value)}
+                  onChange={e => {
+                    setLoginUsername(e.target.value);
+                    if (loginError) setLoginError('');
+                  }}
                   placeholder={t('请输入用户名', 'Entrez votre nom d\'utilisateur')}
                 />
               ) : (
                 <div className="relative">
                   <select
-                    required
-                    className="theme-select w-full appearance-none pr-8"
+                    name="username"
+                    className="theme-select w-full appearance-none pr-8 text-base sm:text-sm"
                     value={loginUsername}
-                    onChange={e => setLoginUsername(e.target.value)}
+                    onChange={e => {
+                      setLoginUsername(e.target.value);
+                      if (loginError) setLoginError('');
+                    }}
                   >
-                    <option value="" disabled>{t('请选择您的账号...', 'Sélectionnez votre compte...')}</option>
-                    {publicUsers.filter(u => u.role !== 'admin').map(u => (
+                    <option value="">{t('请选择您的账号...', 'Sélectionnez votre compte...')}</option>
+                    {selectableUsers.map(u => (
                       <option key={u.username} value={u.username}>{u.username}</option>
                     ))}
                   </select>
@@ -2904,39 +3185,77 @@ export default function App() {
               <label className="block text-sm font-medium text-gray-700 mb-1">{t('密码', 'Mot de passe')}</label>
               <input 
                 type="password" 
-                required 
-                className="theme-input w-full" 
+                name="password"
+                autoComplete="current-password"
+                className="theme-input w-full text-base sm:text-sm" 
                 value={loginPassword} 
-                onChange={e => setLoginPassword(e.target.value)}
+                onChange={e => {
+                  setLoginPassword(e.target.value);
+                  if (loginError) setLoginError('');
+                }}
                 placeholder={t('请输入密码', 'Entrez votre mot de passe')}
               />
             </div>
             <button 
               type="submit"
-              className="w-full bg-blue-600 hover:bg-blue-700 text-white font-medium py-3 px-4 rounded-lg transition-colors mt-2"
+              disabled={isLoggingIn}
+              className="w-full min-h-[48px] bg-blue-600 hover:bg-blue-700 active:bg-blue-800 disabled:opacity-60 text-white font-medium py-3 px-4 rounded-lg transition-colors mt-2 cursor-pointer shadow-xs flex items-center justify-center gap-2 touch-manipulation"
             >
-              {t('登录系统', 'Se connecter')}
+              {isLoggingIn ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>{t('登录中...', 'Connexion en cours...')}</span>
+                </>
+              ) : (
+                t('登录系统', 'Se connecter')
+              )}
             </button>
           </form>
-        </div>
-      </div>
-    );
-  }
 
-  if (userRole === 'pending') {
-    return (
-      <div className="min-h-screen flex flex-col items-center justify-center" style={{backgroundColor: 'var(--bg)'}}>
-        <div className="bg-white p-8 rounded-xl shadow-sm border border-gray-200 text-center max-w-md w-full">
-          <Shield className="w-12 h-12 text-yellow-500 mx-auto mb-4" />
-          <h1 className="text-2xl font-bold text-gray-900 mb-2">{t('等待审核', 'En attente de validation')}</h1>
-          <p className="text-gray-500 mb-8">{t('您的账号已注册成功，请等待管理员分配角色权限。', 'Votre compte a été créé avec succès. Veuillez attendre que l\'administrateur vous attribue un rôle.')}</p>
-          <button 
-            onClick={handleLogout}
-            className="w-full bg-gray-100 hover:bg-gray-200 text-gray-700 font-medium py-3 px-4 rounded-lg transition-colors flex items-center justify-center gap-2"
-          >
-            <LogOut className="w-5 h-5" />
-            {t('退出登录', 'Se déconnecter')}
-          </button>
+          {/* Customer Portal Entrance (100% French as requested) */}
+          <div className="relative my-4">
+            <div className="absolute inset-0 flex items-center">
+              <div className="w-full border-t border-gray-200" />
+            </div>
+            <div className="relative flex justify-center text-xs">
+              <span className="bg-white px-2.5 text-gray-400 font-medium uppercase tracking-wider text-[10px]">
+                Espace Client
+              </span>
+            </div>
+          </div>
+
+          <div>
+            <button
+              type="button"
+              onClick={() => {
+                if (onGoToCustomerPortal) {
+                  onGoToCustomerPortal();
+                } else {
+                  try {
+                    window.history.pushState({}, '', '/client');
+                    window.dispatchEvent(new PopStateEvent('popstate'));
+                  } catch (e) {}
+                }
+              }}
+              className="w-full group bg-slate-50 hover:bg-blue-50/80 active:bg-blue-100 border border-slate-200 hover:border-blue-300 text-slate-800 hover:text-blue-700 py-2.5 px-3.5 rounded-xl transition-all flex items-center justify-between shadow-2xs cursor-pointer"
+            >
+              <div className="flex items-center gap-2.5 text-left">
+                <div className="w-8 h-8 rounded-lg bg-blue-100/90 text-blue-600 group-hover:bg-blue-600 group-hover:text-white flex items-center justify-center transition-colors shrink-0">
+                  <ShoppingCart className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-xs sm:text-sm font-bold text-gray-900 group-hover:text-blue-700 leading-tight">
+                    Accès Espace Client
+                  </div>
+                  <div className="text-[11px] text-gray-500 font-normal">
+                    Portail de commande client en ligne
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-gray-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-all shrink-0" />
+            </button>
+          </div>
+        </div>
         </div>
       </div>
     );
@@ -2945,8 +3264,15 @@ export default function App() {
   return (
     <>
       <header className="app-header print:hidden">
-        <div className="logo cursor-pointer" onClick={() => setCurrentView('list')}>
-          <ShoppingCart className="w-6 h-6" />
+        <div className="logo cursor-pointer flex items-center gap-2.5" onClick={() => setCurrentView('list')}>
+          <img 
+            src={COMPANY_LOGO_URL} 
+            alt="Logo" 
+            className="w-7 h-7 object-contain rounded-md"
+            onError={(e) => {
+              (e.currentTarget as HTMLElement).style.display = 'none';
+            }}
+          />
           <span className="truncate">TTP order management</span>
         </div>
         <div className="header-actions flex items-center gap-4 w-full sm:w-auto">
@@ -3002,6 +3328,30 @@ export default function App() {
             >
               <span className="text-sm">🔔</span>
               <span>{t(`客户订单待审核 (${pendingReviewCount})`, `Commandes Clients (${pendingReviewCount})`)}</span>
+            </button>
+          )}
+          {pendingFinanceCount > 0 && (userRole === '财务' || userRole === 'admin') && (
+            <button
+              onClick={() => {
+                setCurrentView('list');
+              }}
+              className="animate-pulse px-3 py-1.5 bg-red-600 hover:bg-red-700 active:bg-red-800 text-white rounded-xl text-xs font-bold shadow-sm flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-all"
+              title={t('有订单等待财务处理确认', 'Commandes en attente de validation comptable')}
+            >
+              <span className="text-sm">🔔</span>
+              <span>{t(`待财务确认 (${pendingFinanceCount})`, `À Valider Compta (${pendingFinanceCount})`)}</span>
+            </button>
+          )}
+          {pendingAssistantCount > 0 && (userRole === '助销' || userRole === 'admin') && (
+            <button
+              onClick={() => {
+                setCurrentView('list');
+              }}
+              className="animate-pulse px-3 py-1.5 bg-purple-600 hover:bg-purple-700 active:bg-purple-800 text-white rounded-xl text-xs font-bold shadow-sm flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-all"
+              title={t('有新订单等待助销确认', 'Commandes en attente de confirmation')}
+            >
+              <span className="text-sm">🔔</span>
+              <span>{t(`待助销确认 (${pendingAssistantCount})`, `À Confirmer (${pendingAssistantCount})`)}</span>
             </button>
           )}
           <div className="header-tools border-l-0 sm:border-l sm:pl-4 border-gray-200">
@@ -3478,6 +3828,21 @@ export default function App() {
                                   {t('置顶', 'PIN')}
                                 </span>
                               )}
+                              {userRole === '财务' && order.status === '助销已确认' && (
+                                <span className="bg-red-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs animate-pulse">
+                                  {t('待处理', 'À TRAITER')}
+                                </span>
+                              )}
+                              {userRole === '助销' && order.status === '新建' && (
+                                <span className="bg-purple-600 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs animate-pulse">
+                                  {t('待确认', 'À CONFIRMER')}
+                                </span>
+                              )}
+                              {userRole === '仓管' && ['财务已确认', '已通知备货', '已叫车'].includes(order.status) && (
+                                <span className="bg-orange-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs animate-pulse">
+                                  {t('待发货', 'À EXPÉDIER')}
+                                </span>
+                              )}
                               <span>{order.id}</span>
                               <button
                                 type="button"
@@ -3630,6 +3995,21 @@ export default function App() {
                             {((order.id || '').trim().toLowerCase() === 'new order' || (order.createdByCustomer && order.status === '待销售审核')) && (
                               <span className="bg-amber-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs animate-pulse">
                                 {t('置顶', 'PIN')}
+                              </span>
+                            )}
+                            {userRole === '财务' && order.status === '助销已确认' && (
+                              <span className="bg-red-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs animate-pulse">
+                                {t('待处理', 'À TRAITER')}
+                              </span>
+                            )}
+                            {userRole === '助销' && order.status === '新建' && (
+                              <span className="bg-purple-600 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs animate-pulse">
+                                {t('待确认', 'À CONFIRMER')}
+                              </span>
+                            )}
+                            {userRole === '仓管' && ['财务已确认', '已通知备货', '已叫车'].includes(order.status) && (
+                              <span className="bg-orange-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs animate-pulse">
+                                {t('待发货', 'À EXPÉDIER')}
                               </span>
                             )}
                             <button
@@ -3938,7 +4318,7 @@ export default function App() {
                     </button>
 
                     <button
-                      onClick={handleGenerateOrderPdf}
+                      onClick={() => handleGenerateOrderPdf(viewingOrder)}
                       disabled={generatingPdf || generatingImage}
                       className={`p-2 ${generatingPdf ? 'bg-rose-300' : 'bg-rose-600 hover:bg-rose-700'} text-white rounded-lg transition-colors flex items-center gap-1.5 shadow-xs`}
                       title={t("生成法语版PDF(Bon de Commande)", "Générer PDF Commande")}
@@ -4363,35 +4743,39 @@ export default function App() {
               </div>
             </div>
             </div>
+          </div>
+        )}
 
-            {/* Hidden Order Export Element (100% French Bon de Commande matching Customer Portal) */}
-            {(() => {
-              const activeOrder = pdfTargetOrder || viewingOrder;
-              if (!activeOrder) {
-                return <div ref={orderExportRef} style={{ display: 'none' }} />;
-              }
+        {/* Hidden Order Export Element (100% French Bon de Commande matching Customer Portal) */}
+        {(() => {
+          const activeOrder = pdfTargetOrder || viewingOrder;
+          if (!activeOrder) {
+            return <div ref={orderExportRef} style={{ display: 'none' }} />;
+          }
 
-              const orderCustomer = activeOrder.customer || customers.find(c => c['客户代码'] === activeOrder.customerCode || c['客户名'] === activeOrder.customerName);
-              const customerName = orderCustomer?.['客户名'] || activeOrder.customerName || 'Client';
-              const customerCode = orderCustomer?.['客户代码'] || activeOrder.customerCode || '-';
-              const customerPhone = orderCustomer?.['电话号码'] || '-';
-              const customerRegion = orderCustomer?.['所在地区'] || activeOrder.city || '-';
+          const orderCustomer = activeOrder.customer || customers.find(c => c['客户代码'] === activeOrder.customerCode || c['客户名'] === activeOrder.customerName);
+          const customerName = orderCustomer?.['客户名'] || activeOrder.customerName || 'Client';
+          const customerCode = orderCustomer?.['客户代码'] || activeOrder.customerCode || '-';
+          const customerPhone = orderCustomer?.['电话号码'] || '-';
+          const customerRegion = orderCustomer?.['所在地区'] || activeOrder.city || '-';
 
-              const orderDate = activeOrder.businessDate 
-                ? activeOrder.businessDate 
-                : (activeOrder.createdAt?.seconds 
-                    ? new Date(activeOrder.createdAt.seconds * 1000).toLocaleDateString('fr-FR')
-                    : (activeOrder.createdAt?.toDate ? activeOrder.createdAt.toDate().toLocaleDateString('fr-FR') : new Date().toLocaleDateString('fr-FR')));
+          const orderDate = activeOrder.businessDate 
+            ? activeOrder.businessDate 
+            : (activeOrder.createdAt?.seconds 
+                ? new Date(activeOrder.createdAt.seconds * 1000).toLocaleDateString('fr-FR')
+                : (activeOrder.createdAt?.toDate ? activeOrder.createdAt.toDate().toLocaleDateString('fr-FR') : new Date().toLocaleDateString('fr-FR')));
 
-              const displayOrderNo = activeOrder.id?.toUpperCase().includes('NEW') 
-                ? 'NEW ORDER' 
-                : (activeOrder.id?.includes('-') ? activeOrder.id.toUpperCase() : (activeOrder.id?.length > 12 ? activeOrder.id.slice(-8).toUpperCase() : (activeOrder.id || '-').toUpperCase()));
+          const displayOrderNo = activeOrder.id?.toUpperCase().includes('NEW') 
+            ? 'NEW ORDER' 
+            : (activeOrder.id?.includes('-') ? activeOrder.id.toUpperCase() : (activeOrder.id?.length > 12 ? activeOrder.id.slice(-8).toUpperCase() : (activeOrder.id || '-').toUpperCase()));
 
-              return (
-                <div ref={orderExportRef} style={{ display: 'none', position: 'static', width: '200mm', background: 'white', padding: '10mm', boxSizing: 'border-box', color: 'black', fontFamily: 'Arial, sans-serif' }}>
-                  <div style={{ textAlign: 'center', marginBottom: '30px' }}>
-                    <h1 style={{ fontSize: '28px', margin: '0 0 10px 0', fontWeight: 'bold' }}>Bon de Commande</h1>
-                  </div>
+          const orderOverallTotal = activeOrder.totalAmount ?? activeOrder.items?.reduce((sum: number, item: any) => sum + (Number(item.totalPrice) || (Number(item.quantity) * Number(item.unitPrice)) || 0), 0) ?? 0;
+
+          return (
+            <div ref={orderExportRef} style={{ display: 'none', position: 'static', width: '200mm', background: 'white', padding: '10mm', boxSizing: 'border-box', color: 'black', fontFamily: 'Arial, sans-serif' }}>
+              <div style={{ textAlign: 'center', marginBottom: '30px' }}>
+                <h1 style={{ fontSize: '28px', margin: '0 0 10px 0', fontWeight: 'bold' }}>Bon de Commande</h1>
+              </div>
                   
                   <div style={{ marginBottom: '20px', fontSize: '14px', display: 'flex', justifyContent: 'space-between' }}>
                     <div>
@@ -4464,26 +4848,24 @@ export default function App() {
                                 </td>
                               </tr>
                               {groupArray.map((item: any, idx: number) => {
-                                const priceData = findPriceItem(item);
-                                const imageUrl = priceData?.['图片'];
+                                const imageUrl = getProductImageUrl(item, prices);
+                                const designation = translateProductToFrench(item, prices);
                                 
                                 return (
                                   <tr key={`${cat.id}-${idx}`} style={{ breakInside: 'avoid', pageBreakInside: 'avoid' }}>
                                     <td style={{ border: '1px solid #333', padding: '8px', textAlign: 'center', verticalAlign: 'middle' }}>
-                                      {imageUrl ? (
-                                        <div style={{ width: '140px', height: '140px', margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#f8f9fa', overflow: 'hidden' }}>
-                                          <img 
-                                            src={imageUrl} 
-                                            alt="" 
-                                            crossOrigin="anonymous"
-                                            style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }} 
-                                            referrerPolicy="no-referrer"
-                                          />
-                                        </div>
-                                      ) : null}
+                                      <div style={{ width: '130px', height: '130px', margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#f8f9fa', borderRadius: '6px', overflow: 'hidden' }}>
+                                        <img 
+                                          src={imageUrl} 
+                                          alt={designation} 
+                                          crossOrigin="anonymous"
+                                          style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }} 
+                                          referrerPolicy="no-referrer"
+                                        />
+                                      </div>
                                     </td>
-                                    <td style={{ border: '1px solid #333', padding: '8px', textAlign: 'center', verticalAlign: 'middle', fontSize: '14px', textTransform: 'uppercase', fontWeight: 'bold' }}>
-                                      {translateProductForPdf(item)}
+                                    <td style={{ border: '1px solid #333', padding: '8px 12px', textAlign: 'center', verticalAlign: 'middle', fontSize: '14px', textTransform: 'uppercase', fontWeight: 'bold' }}>
+                                      {designation}
                                     </td>
                                     <td style={{ border: '1px solid #333', padding: '8px', textAlign: 'center', verticalAlign: 'middle', fontSize: '14px' }}>
                                       {item.quantity}
@@ -4506,7 +4888,7 @@ export default function App() {
                           Total Général
                         </td>
                         <td style={{ border: '1px solid #333', padding: '10px', textAlign: 'right', fontWeight: 'bold', fontSize: '16px', background: '#f8f9fa' }}>
-                          {Math.round(activeOrder.totalAmount || 0).toLocaleString()}
+                          {Math.round(orderOverallTotal).toLocaleString()}
                         </td>
                       </tr>
                     </tbody>
@@ -4585,8 +4967,6 @@ export default function App() {
                 </div>
               );
             })()}
-          </div>
-        )}
 
         {currentView === 'create' && (
           <>
@@ -4660,6 +5040,12 @@ export default function App() {
               </select>
             </div>
             
+            {errorMsg && (
+              <div className="bg-red-50 border border-red-200 p-3 rounded-md flex items-start space-x-2 mt-4 mb-2">
+                <AlertCircle className="w-4 h-4 text-red-500 mt-0.5 flex-shrink-0" />
+                <p className="text-red-700 text-sm">{errorMsg}</p>
+              </div>
+            )}
             <div style={{marginTop: '20px', display: 'flex', justifyContent: 'flex-end', marginBottom: '80px'}}>
               <button 
                 className="theme-btn btn-primary"
@@ -4688,7 +5074,7 @@ export default function App() {
             <div className="form-group relative mb-4">
               <label className="theme-label">{t('选择/搜索客户', 'Choisir / Rechercher un Client')}</label>
               
-              <div className="relative">
+              <div className="relative" ref={customerDropdownRef}>
                 <input
                   type="text"
                   className="theme-input w-full pr-10 cursor-pointer text-sm font-medium"
@@ -4697,13 +5083,36 @@ export default function App() {
                     isCustomerDropdownOpen 
                       ? customerSearchQuery 
                       : (selectedCustomerIndex !== '' && customers[Number(selectedCustomerIndex)]
-                          ? `${customers[Number(selectedCustomerIndex)]['客户名']}${customers[Number(selectedCustomerIndex)]['所在地区'] ? ` (${customers[Number(selectedCustomerIndex)]['所在地区']})` : ''}`
+                          ? `${customers[Number(selectedCustomerIndex)]['客户名'] || customers[Number(selectedCustomerIndex)]['客户名称'] || ''}${customers[Number(selectedCustomerIndex)]['所在地区'] ? ` (${customers[Number(selectedCustomerIndex)]['所在地区']})` : ''}`
                           : ''
                         )
                   }
                   onChange={(e) => {
                     setCustomerSearchQuery(e.target.value);
                     setIsCustomerDropdownOpen(true);
+                    setErrorMsg('');
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const matching = customers
+                        .filter(c => String(c['销售'] || '').trim().toLowerCase() === String(selectedSalesInCreate || '').trim().toLowerCase())
+                        .map(c => ({ c, realIdx: customers.findIndex(orig => orig === c) }))
+                        .filter(({ c }) => {
+                          if (!customerSearchQuery.trim()) return true;
+                          const q = customerSearchQuery.toLowerCase();
+                          const cName = (c['客户名'] || c['客户名称'] || '').toLowerCase();
+                          return cName.includes(q) || 
+                                 (c['所在地区'] || '').toLowerCase().includes(q) ||
+                                 (c['客户代码'] || '').toLowerCase().includes(q);
+                        });
+                      if (matching.length > 0) {
+                        handleSelectCustomer(matching[0].realIdx.toString());
+                        setIsCustomerDropdownOpen(false);
+                        setCustomerSearchQuery('');
+                        setErrorMsg('');
+                      }
+                    }
                   }}
                   onFocus={() => {
                     setIsCustomerDropdownOpen(true);
@@ -4744,14 +5153,7 @@ export default function App() {
 
                 {/* Dropdown Options List */}
                 {isCustomerDropdownOpen && (
-                  <>
-                    {/* Invisible overlay background to automatically close on outside click */}
-                    <div 
-                      className="fixed inset-0 z-10" 
-                      onClick={() => setIsCustomerDropdownOpen(false)} 
-                    />
-                    
-                    <div className="absolute top-full left-0 right-0 mt-1 max-h-60 bg-white border border-gray-200 rounded-lg shadow-lg overflow-y-auto z-20 divide-y divide-gray-50">
+                  <div className="absolute top-full left-0 right-0 mt-1 max-h-60 bg-white border border-gray-200 rounded-lg shadow-lg overflow-y-auto z-20 divide-y divide-gray-50">
                       
                       {/* Filtered Customer List */}
                       {customers
@@ -4763,7 +5165,8 @@ export default function App() {
                         .filter(({ c }) => {
                           if (!customerSearchQuery.trim()) return true;
                           const q = customerSearchQuery.toLowerCase();
-                          return (c['客户名'] || '').toLowerCase().includes(q) || 
+                          const cName = (c['客户名'] || c['客户名称'] || '').toLowerCase();
+                          return cName.includes(q) || 
                                  (c['所在地区'] || '').toLowerCase().includes(q) ||
                                  (c['客户代码'] || '').toLowerCase().includes(q);
                         })
@@ -4782,7 +5185,7 @@ export default function App() {
                                 : 'hover:bg-gray-100 text-gray-700'
                             }`}
                           >
-                            <span className="font-medium truncate">{c['客户名']}</span>
+                            <span className="font-medium truncate">{c['客户名'] || c['客户名称']}</span>
                             <span className={`text-[10px] ${
                               selectedCustomerIndex === realIdx.toString() ? 'text-blue-100' : 'text-gray-400'
                             }`}>
@@ -4799,7 +5202,8 @@ export default function App() {
                         .filter(c => {
                           if (!customerSearchQuery.trim()) return true;
                           const q = customerSearchQuery.toLowerCase();
-                          return (c['客户名'] || '').toLowerCase().includes(q) || 
+                          const cName = (c['客户名'] || c['客户名称'] || '').toLowerCase();
+                          return cName.includes(q) || 
                                  (c['所在地区'] || '').toLowerCase().includes(q) ||
                                  (c['客户代码'] || '').toLowerCase().includes(q);
                         }).length === 0 && (
@@ -4808,7 +5212,6 @@ export default function App() {
                           </div>
                         )}
                     </div>
-                  </>
                 )}
               </div>
             </div>
@@ -4820,7 +5223,7 @@ export default function App() {
                   <input 
                     className="theme-input bg-gray-50 cursor-not-allowed" 
                     style={{padding: '2px 6px', fontSize: '0.8rem', flex: 1, marginLeft: '10px'}} 
-                    value={editableCustomer['客户名'] || ''} 
+                    value={editableCustomer['客户名'] || editableCustomer['客户名称'] || ''} 
                     readOnly
                   />
                 </div>
@@ -5078,11 +5481,21 @@ export default function App() {
               </div>
             )}
             
+            {errorMsg && (
+              <div className="bg-red-50 border border-red-200 p-3 rounded-md flex items-start space-x-2 mt-4 mb-2">
+                <AlertCircle className="w-4 h-4 text-red-500 mt-0.5 flex-shrink-0" />
+                <p className="text-red-700 text-sm">{errorMsg}</p>
+              </div>
+            )}
+            
             <div style={{marginTop: '20px', display: 'flex', justifyContent: 'space-between', marginBottom: '80px'}}>
               <button 
                 className="theme-btn btn-secondary" 
                 style={{background: '#f1f5f9', color: 'var(--text-main)'}} 
-                onClick={() => setCurrentStep(1)}
+                onClick={() => {
+                  setErrorMsg('');
+                  setCurrentStep(1);
+                }}
               >
                 {t('上一步', 'Précédent')}
               </button>
@@ -5093,12 +5506,21 @@ export default function App() {
                     setErrorMsg(t('请先选择客户', 'Veuillez d\'abord choisir un client'));
                     return;
                   }
-                  if (!editableCustomer['客户名']?.trim()) {
+                  const custName = (editableCustomer['客户名'] || editableCustomer['客户名称'] || '').trim();
+                  if (!custName) {
                     setErrorMsg(t('客户名称不能为空', 'Le nom du client ne peut pas être vide'));
                     return;
                   }
                   setErrorMsg('');
+                  setIsCustomerDropdownOpen(false);
                   setCurrentStep(3);
+                  try {
+                    window.scrollTo({ top: 0, behavior: 'instant' });
+                    const mainLayout = document.querySelector('.main-layout');
+                    if (mainLayout) mainLayout.scrollTop = 0;
+                    const contentScroll = document.querySelector('.content-scroll');
+                    if (contentScroll) contentScroll.scrollTop = 0;
+                  } catch (e) {}
                 }}
               >
                 {t('下一步: 选择物料', 'Suivant: Choisir le Produit')}
@@ -5154,17 +5576,58 @@ export default function App() {
               </button>
             </div>
 
+            {/* Coupon Incentive Banner for Salesperson reviewing Customer Self-Order */}
+            {canShowCoupon && (
+              <div className="mb-4 bg-gradient-to-r from-amber-50 to-orange-50 border border-amber-200 text-amber-900 px-4 py-3 rounded-xl text-xs flex flex-wrap items-center justify-between gap-3 shadow-xs">
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xl">🎟️</span>
+                  <div>
+                    <span className="font-bold text-amber-950">
+                      {t('客户自主下单·审核激励权限已解锁', 'Privilège de révision commande client déverrouillé')}
+                    </span>
+                    <p className="text-[11px] text-amber-800 mt-0.5">
+                      {t(
+                        '此订单由客户手机自主下单。您可以在【优惠券】品类中核准并添加 BON DE RÉDUCTION 数量。',
+                        'Cette commande a été passée par le client. Vous pouvez ajouter des bons de réduction (BON DE RÉDUCTION).'
+                      )}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedCategory('优惠券')}
+                  className={`px-3 py-1.5 rounded-lg font-bold text-xs transition-all shadow-xs flex items-center gap-1 ${
+                    selectedCategory === '优惠券'
+                      ? 'bg-amber-600 text-white ring-2 ring-amber-300'
+                      : 'bg-white text-amber-800 border border-amber-300 hover:bg-amber-100'
+                  }`}
+                >
+                  <span>🎟️</span>
+                  {t('进入优惠券选品', 'Choisir Bon de Réduction')}
+                </button>
+              </div>
+            )}
+
             {/* Category Tabs */}
             <div style={{ display: 'flex', gap: '8px', marginBottom: '20px', flexWrap: 'wrap', background: 'var(--bg-main)', padding: '12px', borderRadius: '12px' }}>
-              {['盆系列', '桶系列', '水壶水杯系列', '椅子凳子系列', '其他'].map(catZh => {
-                const catFr = catZh === '盆系列' ? 'Bassines' : (catZh === '桶系列' ? 'Seaux' : (catZh === '水壶水杯系列' ? 'Gourdes' : (catZh === '椅子凳子系列' ? 'Chaises' : 'Autres')));
+              {(canShowCoupon 
+                ? ['盆系列', '桶系列', '水壶水杯系列', '椅子凳子系列', '其他', '优惠券']
+                : ['盆系列', '桶系列', '水壶水杯系列', '椅子凳子系列', '其他']
+              ).map(catZh => {
+                const catFr = catZh === '盆系列' ? 'Bassines' : (catZh === '桶系列' ? 'Seaux' : (catZh === '水壶水杯系列' ? 'Gourdes' : (catZh === '椅子凳子系列' ? 'Chaises' : (catZh === '优惠券' ? 'Bon de réduction' : 'Autres'))));
                 const isCatActive = selectedCategory === catZh;
+                const isCouponTab = catZh === '优惠券';
                 return (
                 <button
                   key={catZh}
                   onClick={() => setSelectedCategory(catZh)}
-                  className={`px-4 py-2 rounded-full transition-all text-sm font-medium ${isCatActive ? 'bg-primary text-white shadow-md scale-105' : 'bg-white text-gray-600 border border-gray-200 hover:border-primary/50'}`}
+                  className={`px-4 py-2 rounded-full transition-all text-sm font-medium flex items-center gap-1.5 ${
+                    isCatActive 
+                      ? (isCouponTab ? 'bg-amber-600 text-white shadow-md scale-105 ring-2 ring-amber-300' : 'bg-primary text-white shadow-md scale-105') 
+                      : (isCouponTab ? 'bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100 font-semibold' : 'bg-white text-gray-600 border border-gray-200 hover:border-primary/50')
+                  }`}
                 >
+                  {isCouponTab && <span>🎟️</span>}
                   {t(catZh, catFr)}
                 </button>
               )})}
@@ -7112,6 +7575,89 @@ export default function App() {
         </div>
       )}
     </>
+  );
+}
+
+export default function App() {
+  // Default to customer portal in front on homepage, unless navigating to /staff or staff session exists
+  const [inCustomerPortal, setInCustomerPortal] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    const path = window.location.pathname;
+    const hash = window.location.hash;
+    const portal = new URLSearchParams(window.location.search).get('portal');
+    
+    // Explicit staff route
+    if (path.startsWith('/staff') || hash.startsWith('#staff') || portal === 'staff') {
+      return false;
+    }
+    // Explicit client route
+    if (path.startsWith('/client') || hash.startsWith('#client') || portal === 'client') {
+      return true;
+    }
+    // Auto-detect existing logged-in session: if staff is already logged in and client is not
+    try {
+      const hasStaffSession = !!localStorage.getItem('ttp_user_profile');
+      const hasClientSession = !!localStorage.getItem('ttp_client_session');
+      if (hasStaffSession && !hasClientSession) {
+        return false;
+      }
+    } catch (e) {}
+
+    // Default: Customer portal in front on homepage
+    return true;
+  });
+
+  useEffect(() => {
+    const handlePopState = () => {
+      const path = window.location.pathname;
+      const hash = window.location.hash;
+      const portal = new URLSearchParams(window.location.search).get('portal');
+      if (path.startsWith('/staff') || hash.startsWith('#staff') || portal === 'staff') {
+        setInCustomerPortal(false);
+      } else if (path.startsWith('/client') || hash.startsWith('#client') || portal === 'client') {
+        setInCustomerPortal(true);
+      } else {
+        try {
+          const hasStaffSession = !!localStorage.getItem('ttp_user_profile');
+          const hasClientSession = !!localStorage.getItem('ttp_client_session');
+          if (hasStaffSession && !hasClientSession) {
+            setInCustomerPortal(false);
+            return;
+          }
+        } catch (e) {}
+        setInCustomerPortal(true);
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('hashchange', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('hashchange', handlePopState);
+    };
+  }, []);
+
+  if (inCustomerPortal) {
+    return (
+      <CustomerPortal 
+        onBackToStaff={() => {
+          setInCustomerPortal(false);
+          try {
+            window.history.pushState({}, '', '/staff');
+          } catch (e) {}
+        }} 
+      />
+    );
+  }
+
+  return (
+    <InternalApp 
+      onGoToCustomerPortal={() => {
+        setInCustomerPortal(true);
+        try {
+          window.history.pushState({}, '', '/');
+        } catch (e) {}
+      }}
+    />
   );
 }
 

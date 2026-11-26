@@ -13,11 +13,11 @@ const PORT = 3000;
 
 app.use(express.json());
 
-// Google Sheets CSV Export URLs
-const INVENTORY_URL = 'https://docs.google.com/spreadsheets/d/10DlfmwvyuEWLBDBY0N9ZcHNbzVC3ImX-jecPYMSOVsE/export?format=csv&gid=956994158';
-const CUSTOMERS_URL = 'https://docs.google.com/spreadsheets/d/1sL-g0IiPox4FymR4Qt8Ru1ErqXZXuZLRxfM-_1wOE9A/export?format=csv&gid=1372374637';
-const PRICES_URL = 'https://docs.google.com/spreadsheets/d/1sL-g0IiPox4FymR4Qt8Ru1ErqXZXuZLRxfM-_1wOE9A/export?format=csv&gid=432782581';
-const DEBTS_URL = 'https://docs.google.com/spreadsheets/d/190CYOeWCVB68eCOszi7VwADf3N3jHwN7msmI1jmgzlg/gviz/tq?tqx=out:csv&gid=155272922';
+// Google Sheets CSV Export URLs (Default fallback URLs)
+const DEFAULT_INVENTORY_URL = 'https://docs.google.com/spreadsheets/d/10DlfmwvyuEWLBDBY0N9ZcHNbzVC3ImX-jecPYMSOVsE/export?format=csv&gid=956994158';
+const DEFAULT_CUSTOMERS_URL = 'https://docs.google.com/spreadsheets/d/1sL-g0IiPox4FymR4Qt8Ru1ErqXZXuZLRxfM-_1wOE9A/export?format=csv&gid=1372374637';
+const DEFAULT_PRICES_URL = 'https://docs.google.com/spreadsheets/d/1sL-g0IiPox4FymR4Qt8Ru1ErqXZXuZLRxfM-_1wOE9A/export?format=csv&gid=432782581';
+const DEFAULT_DEBTS_URL = 'https://docs.google.com/spreadsheets/d/190CYOeWCVB68eCOszi7VwADf3N3jHwN7msmI1jmgzlg/gviz/tq?tqx=out:csv&gid=155272922';
 
 interface DebtOrderItem {
   materialName: string;
@@ -49,62 +49,202 @@ let debtsCache: {
   lastFetched: number;
 } | null = null;
 
-// File to store orders
+// File to store orders and caches
 const ORDERS_FILE = path.join(process.cwd(), 'orders.json');
 const INVENTORY_STATE_FILE = path.join(process.cwd(), 'inventory_state.json');
 const CUSTOMER_CREDENTIALS_FILE = path.join(process.cwd(), 'customer_credentials.json');
 const GOOGLE_SYNC_CONFIG_FILE = path.join(process.cwd(), 'google_sync_config.json');
+const CUSTOMERS_CACHE_FILE = path.join(process.cwd(), 'customers_cache.json');
+const PRICES_CACHE_FILE = path.join(process.cwd(), 'prices_cache.json');
+const INVENTORY_CACHE_FILE = path.join(process.cwd(), 'inventory_cache.json');
 
 // Default Webhook URL for Google Sheets customer credentials synchronization
 const DEFAULT_GOOGLE_SHEETS_WEBHOOK_URL = 'https://script.google.com/macros/s/AKfycbzVHPKwcAeofnU0A_U5OuZvGss7S_XaGRTIxs0owDOc15weiXgOEbn7LcRI4Q-vFXHkQQ/exec';
 
+// JSON File helper utilities
+async function readJsonFile<T>(filePath: string, fallback: T): Promise<T> {
+  try {
+    const raw = await fs.readFile(filePath, 'utf-8');
+    return JSON.parse(raw) as T;
+  } catch (err) {
+    return fallback;
+  }
+}
+
+async function writeJsonFile<T>(filePath: string, data: T): Promise<void> {
+  try {
+    await fs.writeFile(filePath, JSON.stringify(data, null, 2), 'utf-8');
+  } catch (err) {
+    console.error(`Failed to write JSON file at ${filePath}:`, err);
+  }
+}
+
 // Helper to get and save customer credentials
 async function getCustomerCredentials(): Promise<Record<string, { account: string; password: string; updatedAt?: string; sales?: string }>> {
-  try {
-    const raw = await fs.readFile(CUSTOMER_CREDENTIALS_FILE, 'utf-8');
-    return JSON.parse(raw);
-  } catch (err) {
-    return {};
-  }
+  return readJsonFile(CUSTOMER_CREDENTIALS_FILE, {});
 }
 
 async function saveCustomerCredentials(credentials: Record<string, { account: string; password: string; updatedAt?: string; sales?: string }>) {
-  await fs.writeFile(CUSTOMER_CREDENTIALS_FILE, JSON.stringify(credentials, null, 2), 'utf-8');
+  await writeJsonFile(CUSTOMER_CREDENTIALS_FILE, credentials);
 }
 
-async function getGoogleSyncConfig(): Promise<{ webhookUrl: string }> {
+interface GoogleSyncConfig {
+  webhookUrl?: string;
+  customersUrl?: string;
+  pricesUrl?: string;
+  inventoryUrl?: string;
+  debtsUrl?: string;
+}
+
+async function getGoogleSyncConfig(): Promise<GoogleSyncConfig> {
   try {
     const raw = await fs.readFile(GOOGLE_SYNC_CONFIG_FILE, 'utf-8');
     const parsed = JSON.parse(raw);
-    return { webhookUrl: parsed.webhookUrl || process.env.GOOGLE_SHEETS_WEBHOOK_URL || DEFAULT_GOOGLE_SHEETS_WEBHOOK_URL };
+    return {
+      webhookUrl: parsed.webhookUrl || process.env.GOOGLE_SHEETS_WEBHOOK_URL || DEFAULT_GOOGLE_SHEETS_WEBHOOK_URL,
+      customersUrl: parsed.customersUrl || process.env.GOOGLE_CUSTOMERS_URL || DEFAULT_CUSTOMERS_URL,
+      pricesUrl: parsed.pricesUrl || process.env.GOOGLE_PRICES_URL || DEFAULT_PRICES_URL,
+      inventoryUrl: parsed.inventoryUrl || process.env.GOOGLE_INVENTORY_URL || DEFAULT_INVENTORY_URL,
+      debtsUrl: parsed.debtsUrl || process.env.GOOGLE_DEBTS_URL || DEFAULT_DEBTS_URL
+    };
   } catch (err) {
-    return { webhookUrl: process.env.GOOGLE_SHEETS_WEBHOOK_URL || DEFAULT_GOOGLE_SHEETS_WEBHOOK_URL };
+    return {
+      webhookUrl: process.env.GOOGLE_SHEETS_WEBHOOK_URL || DEFAULT_GOOGLE_SHEETS_WEBHOOK_URL,
+      customersUrl: process.env.GOOGLE_CUSTOMERS_URL || DEFAULT_CUSTOMERS_URL,
+      pricesUrl: process.env.GOOGLE_PRICES_URL || DEFAULT_PRICES_URL,
+      inventoryUrl: process.env.GOOGLE_INVENTORY_URL || DEFAULT_INVENTORY_URL,
+      debtsUrl: process.env.GOOGLE_DEBTS_URL || DEFAULT_DEBTS_URL
+    };
   }
 }
 
-async function saveGoogleSyncConfig(cfg: { webhookUrl: string }) {
-  await fs.writeFile(GOOGLE_SYNC_CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf-8');
+async function saveGoogleSyncConfig(cfg: GoogleSyncConfig) {
+  const current = await getGoogleSyncConfig();
+  const merged = { ...current, ...cfg };
+  await writeJsonFile(GOOGLE_SYNC_CONFIG_FILE, merged);
 }
 
 // Target Google Sheet ID
 const TARGET_SHEET_ID = '1DJ9mF8iaJEl1226fjzojGwZxrg687_AuXFoloR0EPI4';
 
-// Helper to fetch and parse CSV
-async function fetchCSV(url: string) {
+// Helper to fetch and parse CSV with timeout and HTML login page detection
+async function fetchCSV(url: string, timeoutMs: number = 8000) {
   try {
     const separator = url.includes('?') ? '&' : '?';
     const busterUrl = `${url}${separator}_t=${Date.now()}`;
-    const response = await axios.get(busterUrl);
-    const records = parse(response.data, {
+    const response = await axios.get(busterUrl, {
+      timeout: timeoutMs,
+      maxRedirects: 5,
+      validateStatus: (status) => status === 200,
+      headers: {
+        'Accept': 'text/csv, text/plain, */*'
+      }
+    });
+
+    const rawData = String(response.data || '');
+    if (
+      rawData.trim().startsWith('<!DOCTYPE html') ||
+      rawData.includes('accounts.google.com') ||
+      rawData.includes('ServiceLogin') ||
+      rawData.includes('document-root')
+    ) {
+      throw new Error(`Google Sheet returned 401 Unauthorized (Private sheet redirecting to login page). To fix, set Google Sheet permissions to "Anyone with the link can view".`);
+    }
+
+    const records = parse(rawData, {
       columns: true,
       skip_empty_lines: true,
-      trim: true
+      trim: true,
+      relax_column_count: true
     });
     return records;
-  } catch (error) {
-    console.error(`Error fetching CSV from ${url}:`, error);
+  } catch (error: any) {
+    const errMsg = error.response?.status === 401
+      ? `HTTP 401 Unauthorized: Sheet is private or requires authentication`
+      : error.message;
+    console.error(`Error fetching CSV from ${url}:`, errMsg);
     throw error;
   }
+}
+
+// High-reliability helper to get Customers data (with cache fallback & credentials merge)
+async function getCustomersData(): Promise<{ data: any[]; source: 'live' | 'cache'; error?: string }> {
+  const config = await getGoogleSyncConfig();
+  const targetUrl = config.customersUrl || DEFAULT_CUSTOMERS_URL;
+  let records: any[] | null = null;
+  let fetchError: string | null = null;
+
+  try {
+    records = await fetchCSV(targetUrl, 8000);
+    if (Array.isArray(records) && records.length > 0) {
+      records.forEach((c: any) => {
+        const name = (c['客户名'] || c['客户名称'] || '').trim();
+        c['客户名'] = name;
+        c['客户名称'] = name;
+      });
+      await writeJsonFile(CUSTOMERS_CACHE_FILE, records);
+    }
+  } catch (err: any) {
+    fetchError = err.message || String(err);
+    console.warn(`[Customers Sheet Sync] Warning: ${fetchError}. Falling back to cached customer data.`);
+  }
+
+  if (!records || !Array.isArray(records) || records.length === 0) {
+    records = await readJsonFile<any[]>(CUSTOMERS_CACHE_FILE, []);
+  }
+
+  // Normalize customer records so both '客户名' and '客户名称' are always present
+  records.forEach((c: any) => {
+    const name = (c['客户名'] || c['客户名称'] || '').trim();
+    c['客户名'] = name;
+    c['客户名称'] = name;
+  });
+
+  // Merge credentials if present
+  const credentials = await getCustomerCredentials();
+  records.forEach((c: any) => {
+    const code = (c['客户代码'] || '').trim();
+    const name = (c['客户名'] || c['客户名称'] || '').trim();
+    const cred = (code && credentials[code]) || (name && credentials[name]);
+    if (cred) {
+      if (cred.account) c['客户账号'] = cred.account;
+      if (cred.password) c['客户密码'] = cred.password;
+    }
+  });
+
+  return {
+    data: records,
+    source: fetchError ? 'cache' : 'live',
+    error: fetchError || undefined
+  };
+}
+
+// High-reliability helper to get Prices data (with cache fallback)
+async function getPricesData(): Promise<{ data: any[]; source: 'live' | 'cache'; error?: string }> {
+  const config = await getGoogleSyncConfig();
+  const targetUrl = config.pricesUrl || DEFAULT_PRICES_URL;
+  let records: any[] | null = null;
+  let fetchError: string | null = null;
+
+  try {
+    records = await fetchCSV(targetUrl, 8000);
+    if (Array.isArray(records) && records.length > 0) {
+      await writeJsonFile(PRICES_CACHE_FILE, records);
+    }
+  } catch (err: any) {
+    fetchError = err.message || String(err);
+    console.warn(`[Prices Sheet Sync] Warning: ${fetchError}. Falling back to cached price data.`);
+  }
+
+  if (!records || !Array.isArray(records) || records.length === 0) {
+    records = await readJsonFile<any[]>(PRICES_CACHE_FILE, []);
+  }
+
+  return {
+    data: records,
+    source: fetchError ? 'cache' : 'live',
+    error: fetchError || undefined
+  };
 }
 
 // API Routes
@@ -144,28 +284,48 @@ app.post('/api/telegram/notify', async (req, res) => {
   }
 });
 
-app.get('/api/inventory', async (req, res) => {
+// Proxy image endpoint to prevent CORS taint in html2canvas and normalize Google Drive links
+app.get('/api/proxy-image', async (req, res) => {
   try {
-    // 1. Fetch CSV data from Google Sheets with cache buster
-    const separator = INVENTORY_URL.includes('?') ? '&' : '?';
-    const busterUrl = `${INVENTORY_URL}${separator}_t=${Date.now()}`;
-    const response = await axios.get(busterUrl);
-    const csvContent = response.data;
+    const rawUrl = req.query.url as string;
+    if (!rawUrl) return res.status(400).send('Missing url parameter');
 
-    // 2. Compute MD5 hash of CSV content to check if it actually changed
-    const currentHash = crypto.createHash('md5').update(csvContent).digest('hex');
+    let fetchUrl = rawUrl;
+    // Normalize Google Drive URLs
+    const driveMatch = rawUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || rawUrl.match(/id=([a-zA-Z0-9_-]+)/);
+    if (driveMatch) {
+      const fileId = driveMatch[1];
+      fetchUrl = `https://drive.google.com/thumbnail?id=${fileId}&sz=w800`;
+    }
 
-    // 3. Parse CSV into records
-    const records = parse(csvContent, {
-      columns: true,
-      skip_empty_lines: true,
-      trim: true
+    const response = await axios.get(fetchUrl, {
+      responseType: 'arraybuffer',
+      timeout: 10000,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+      }
     });
 
-    // 4. Load or initialize inventory state
+    const contentType = response.headers['content-type'] || 'image/png';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(Buffer.from(response.data));
+  } catch (err: any) {
+    console.warn(`[Proxy Image Warning] Failed to proxy ${req.query.url}:`, err.message);
+    res.status(502).send('Failed to fetch image');
+  }
+});
+
+app.get('/api/inventory', async (req, res) => {
+  try {
+    const config = await getGoogleSyncConfig();
+    const inventoryUrl = config.inventoryUrl || DEFAULT_INVENTORY_URL;
+    let records: any[] = [];
     let lastChangedTime = '';
     let savedHash = '';
 
+    // Load saved hash/state
     try {
       const stateData = await fs.readFile(INVENTORY_STATE_FILE, 'utf-8');
       const state = JSON.parse(stateData);
@@ -177,24 +337,53 @@ app.get('/api/inventory', async (req, res) => {
       }
     }
 
-    const nowStr = new Date().toISOString();
+    try {
+      const separator = inventoryUrl.includes('?') ? '&' : '?';
+      const busterUrl = `${inventoryUrl}${separator}_t=${Date.now()}`;
+      const response = await axios.get(busterUrl, {
+        timeout: 8000,
+        maxRedirects: 5,
+        headers: { 'Accept': 'text/csv, text/plain, */*' }
+      });
+      const csvContent = String(response.data || '');
+      
+      if (!csvContent.trim().startsWith('<!DOCTYPE html')) {
+        const currentHash = crypto.createHash('md5').update(csvContent).digest('hex');
+        records = parse(csvContent, {
+          columns: true,
+          skip_empty_lines: true,
+          trim: true,
+          relax_column_count: true
+        });
 
-    // 5. If hash is different, update the state file with current time
-    if (currentHash !== savedHash) {
-      lastChangedTime = nowStr;
-      await fs.writeFile(INVENTORY_STATE_FILE, JSON.stringify({
-        hash: currentHash,
-        lastChanged: lastChangedTime
-      }, null, 2));
-      console.log(`Inventory CSV changed! New hash: ${currentHash}. Last changed time: ${lastChangedTime}`);
-    } else {
-      // If we don't have a lastChangedTime saved yet, initialize it
+        const nowStr = new Date().toISOString();
+        if (currentHash !== savedHash) {
+          lastChangedTime = nowStr;
+          await writeJsonFile(INVENTORY_STATE_FILE, {
+            hash: currentHash,
+            lastChanged: lastChangedTime
+          });
+          console.log(`Inventory CSV changed! New hash: ${currentHash}. Last changed time: ${lastChangedTime}`);
+        } else if (!lastChangedTime) {
+          lastChangedTime = nowStr;
+          await writeJsonFile(INVENTORY_STATE_FILE, {
+            hash: currentHash,
+            lastChanged: lastChangedTime
+          });
+        }
+
+        // Save to cache file
+        if (records.length > 0) {
+          await writeJsonFile(INVENTORY_CACHE_FILE, records);
+        }
+      } else {
+        throw new Error('Google Sheet returned HTML login page (unauthorized).');
+      }
+    } catch (fetchErr: any) {
+      console.warn(`[Inventory Sheet Sync] Warning: ${fetchErr.message}. Serving fallback inventory cache.`);
+      records = await readJsonFile<any[]>(INVENTORY_CACHE_FILE, []);
       if (!lastChangedTime) {
-        lastChangedTime = nowStr;
-        await fs.writeFile(INVENTORY_STATE_FILE, JSON.stringify({
-          hash: currentHash,
-          lastChanged: lastChangedTime
-        }, null, 2));
+        lastChangedTime = new Date().toISOString();
       }
     }
 
@@ -204,35 +393,32 @@ app.get('/api/inventory', async (req, res) => {
     });
   } catch (error) {
     console.error('Failed to fetch inventory data:', error);
-    res.status(500).json({ error: 'Failed to fetch inventory data' });
+    const fallbackRecords = await readJsonFile<any[]>(INVENTORY_CACHE_FILE, []);
+    res.json({
+      data: fallbackRecords,
+      lastChanged: new Date().toISOString()
+    });
   }
 });
 
 app.get('/api/customers', async (req, res) => {
   try {
-    const data = await fetchCSV(CUSTOMERS_URL);
-    const credentials = await getCustomerCredentials();
-    
-    // Merge credentials if present
-    data.forEach((c: any) => {
-      const code = (c['客户代码'] || '').trim();
-      const name = (c['客户名'] || '').trim();
-      const cred = (code && credentials[code]) || (name && credentials[name]);
-      if (cred) {
-        if (cred.account) c['客户账号'] = cred.account;
-        if (cred.password) c['客户密码'] = cred.password;
-      }
-    });
-
+    const { data, source, error } = await getCustomersData();
+    if (source === 'cache') {
+      res.setHeader('X-Data-Source', 'cache');
+      if (error) res.setHeader('X-Sheet-Error', encodeURIComponent(error));
+    }
     res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch customer data' });
+  } catch (error: any) {
+    console.error('Failed to fetch customer data:', error);
+    const fallback = await readJsonFile<any[]>(CUSTOMERS_CACHE_FILE, []);
+    res.json(fallback);
   }
 });
 
 app.get('/api/google-sheets/config', async (req, res) => {
   try {
-    const config = await getGoogleSyncConfig();
+    const syncConfig = await getGoogleSyncConfig();
     const hasServiceAccount = Boolean(
       process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL &&
       process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL.includes('@') &&
@@ -241,13 +427,16 @@ app.get('/api/google-sheets/config', async (req, res) => {
       process.env.GOOGLE_PRIVATE_KEY.length > 50 &&
       process.env.GOOGLE_PRIVATE_KEY.includes('PRIVATE KEY')
     );
-    const syncConfig = await getGoogleSyncConfig();
     const effectiveWebhookUrl = syncConfig.webhookUrl || DEFAULT_GOOGLE_SHEETS_WEBHOOK_URL;
     res.json({
       webhookUrl: effectiveWebhookUrl,
       hasWebhook: Boolean(effectiveWebhookUrl),
       hasServiceAccount,
-      serviceAccountEmail: hasServiceAccount ? process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL : null
+      serviceAccountEmail: hasServiceAccount ? process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL : null,
+      customersUrl: syncConfig.customersUrl || DEFAULT_CUSTOMERS_URL,
+      pricesUrl: syncConfig.pricesUrl || DEFAULT_PRICES_URL,
+      inventoryUrl: syncConfig.inventoryUrl || DEFAULT_INVENTORY_URL,
+      debtsUrl: syncConfig.debtsUrl || DEFAULT_DEBTS_URL
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -256,12 +445,84 @@ app.get('/api/google-sheets/config', async (req, res) => {
 
 app.post('/api/google-sheets/config', async (req, res) => {
   try {
-    const { webhookUrl } = req.body;
-    const cleanUrl = (webhookUrl || '').trim();
-    await saveGoogleSyncConfig({ webhookUrl: cleanUrl });
-    res.json({ success: true, webhookUrl: cleanUrl });
+    const { webhookUrl, customersUrl, pricesUrl, inventoryUrl, debtsUrl } = req.body;
+    const configToSave: GoogleSyncConfig = {};
+    if (webhookUrl !== undefined) configToSave.webhookUrl = (webhookUrl || '').trim();
+    if (customersUrl !== undefined) configToSave.customersUrl = (customersUrl || '').trim();
+    if (pricesUrl !== undefined) configToSave.pricesUrl = (pricesUrl || '').trim();
+    if (inventoryUrl !== undefined) configToSave.inventoryUrl = (inventoryUrl || '').trim();
+    if (debtsUrl !== undefined) configToSave.debtsUrl = (debtsUrl || '').trim();
+    
+    await saveGoogleSyncConfig(configToSave);
+    const updated = await getGoogleSyncConfig();
+    res.json({ success: true, ...updated });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Diagnostic endpoint to test all sheet connections
+app.post('/api/google-sheets/test-connection', async (req, res) => {
+  try {
+    const cfg = await getGoogleSyncConfig();
+    const tests = [
+      { key: 'customers', name: '客户资料 (Customers)', url: req.body.customersUrl || cfg.customersUrl || DEFAULT_CUSTOMERS_URL },
+      { key: 'prices', name: '价格表 (Prices)', url: req.body.pricesUrl || cfg.pricesUrl || DEFAULT_PRICES_URL },
+      { key: 'inventory', name: '库存表 (Inventory)', url: req.body.inventoryUrl || cfg.inventoryUrl || DEFAULT_INVENTORY_URL },
+      { key: 'debts', name: '应收欠款表 (Debts)', url: req.body.debtsUrl || cfg.debtsUrl || DEFAULT_DEBTS_URL }
+    ];
+
+    const results = await Promise.all(
+      tests.map(async (t) => {
+        try {
+          const separator = t.url.includes('?') ? '&' : '?';
+          const buster = `${t.url}${separator}_t=${Date.now()}`;
+          const r = await axios.get(buster, {
+            timeout: 6000,
+            maxRedirects: 5,
+            headers: { 'Accept': 'text/csv, text/plain, */*' }
+          });
+          const raw = String(r.data || '');
+          if (raw.trim().startsWith('<!DOCTYPE html') || raw.includes('accounts.google.com') || raw.includes('ServiceLogin')) {
+            return {
+              key: t.key,
+              name: t.name,
+              url: t.url,
+              ok: false,
+              status: 401,
+              message: 'Google 表格当前设为私有 (HTTP 401 权限不足)。请将共享权限设为「知道链接的任何人可查看」，或在此更换公开链接。'
+            };
+          }
+          return {
+            key: t.key,
+            name: t.name,
+            url: t.url,
+            ok: true,
+            status: r.status,
+            dataLength: raw.length,
+            message: `连接正常 (${raw.length} 字节)`
+          };
+        } catch (err: any) {
+          const status = err.response?.status || 500;
+          let msg = err.message;
+          if (status === 401 || err.response?.status === 401) {
+            msg = '表格权限受限 (HTTP 401)。请在 Google 表格中将共享设置设为「知道链接的任何人可查看 (检视者)」。';
+          }
+          return {
+            key: t.key,
+            name: t.name,
+            url: t.url,
+            ok: false,
+            status,
+            message: msg
+          };
+        }
+      })
+    );
+
+    res.json({ success: true, results });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -304,6 +565,41 @@ app.post('/api/customers/update-credentials', async (req, res) => {
     }
     const cleanAccount = String(account || '').trim();
     const cleanPassword = String(password || '').trim();
+
+    // Check for duplicate account across other customers (prevents account collision)
+    if (cleanAccount) {
+      const lowerAccount = cleanAccount.toLowerCase();
+      const credentials = await getCustomerCredentials();
+      
+      for (const [key, val] of Object.entries(credentials)) {
+        const isSame = (customerCode && key === String(customerCode).trim()) || 
+                       (customerName && key === String(customerName).trim());
+        if (!isSame && val && typeof val === 'object' && (val as any).account) {
+          if ((val as any).account.trim().toLowerCase() === lowerAccount) {
+            return res.status(400).json({
+              error: `账号 "${cleanAccount}" 已被客户【${key}】占用，不同客户不能使用相同账号！`
+            });
+          }
+        }
+      }
+
+      try {
+        const { data: sheetCusts } = await getCustomersData();
+        for (const sc of sheetCusts) {
+          const scCode = (sc['客户代码'] || '').trim();
+          const scName = (sc['客户名'] || '').trim();
+          const isSame = (customerCode && scCode === customerCode) || (customerName && scName === customerName);
+          if (!isSame) {
+            const scAcc = (sc['客户账号'] || '').trim().toLowerCase();
+            if (scAcc && scAcc === lowerAccount) {
+              return res.status(400).json({
+                error: `账号 "${cleanAccount}" 已在表格中被客户【${scName || scCode}】占用，请更换唯一账号！`
+              });
+            }
+          }
+        }
+      } catch (e) {}
+    }
 
     // 1. Save to local credentials storage (always ensures instant, zero-downtime client login)
     const credentials = await getCustomerCredentials();
@@ -484,7 +780,7 @@ app.post(['/api/customer/login', '/api/customers/login'], async (req, res) => {
     const cleanAccount = String(account).trim().toLowerCase();
     const cleanPassword = String(password).trim();
 
-    const data: any[] = await fetchCSV(CUSTOMERS_URL);
+    const { data } = await getCustomersData();
     const credentials = await getCustomerCredentials();
 
     let matchedCustomer: any = null;
@@ -525,10 +821,16 @@ app.post(['/api/customer/login', '/api/customers/login'], async (req, res) => {
 
 app.get('/api/prices', async (req, res) => {
   try {
-    const data = await fetchCSV(PRICES_URL);
+    const { data, source, error } = await getPricesData();
+    if (source === 'cache') {
+      res.setHeader('X-Data-Source', 'cache');
+      if (error) res.setHeader('X-Sheet-Error', encodeURIComponent(error));
+    }
     res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch price data' });
+  } catch (error: any) {
+    console.error('Failed to fetch price data:', error);
+    const fallback = await readJsonFile<any[]>(PRICES_CACHE_FILE, []);
+    res.json(fallback);
   }
 });
 
@@ -540,9 +842,15 @@ app.get('/api/debts', async (req, res) => {
       return res.json(debtsCache.data);
     }
 
-    const separator = DEBTS_URL.includes('?') ? '&' : '?';
-    const busterUrl = `${DEBTS_URL}${separator}_t=${Date.now()}`;
-    const response = await axios.get(busterUrl);
+    const config = await getGoogleSyncConfig();
+    const debtsUrl = config.debtsUrl || DEFAULT_DEBTS_URL;
+    const separator = debtsUrl.includes('?') ? '&' : '?';
+    const busterUrl = `${debtsUrl}${separator}_t=${Date.now()}`;
+    const response = await axios.get(busterUrl, {
+      timeout: 10000,
+      maxRedirects: 5,
+      headers: { 'Accept': 'text/csv, text/plain, */*' }
+    });
     const records = parse(response.data, {
       skip_empty_lines: true,
       relax_column_count: true
@@ -690,7 +998,7 @@ app.get('/api/debts', async (req, res) => {
     if (debtsCache) {
       return res.json(debtsCache.data);
     }
-    res.status(500).json({ error: 'Failed to fetch customer debt data' });
+    res.json({});
   }
 });
 

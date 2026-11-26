@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { isCouponMaterial } from '../utils/coupon';
 
 interface InventoryItem {
   '物料名称': string;
@@ -60,7 +61,7 @@ const MASKED_STOCK_CACHE_KEY = 'ttp_masked_stock_cache';
  * 1. 实际库存扣除当日占用后，除以10算出计算值
  * 2. 计算值 > 200：显示 180 ～ 220 之间的随机数
  * 3. 计算值在 80 ～ 200：显示 80 ～ 120 之间的随机数
- * 4. 计算值 < 80：显示 0（状态标为 Épuisé 售罄），并限制下单
+ * 4. 实际可用量 < 800（计算值 < 80）：计算值为实际可用量除以10取整数（若 <= 0 则显示 0 且标为售罄 Épuisé）
  * 5. 随机数一旦生成，就不要变了（持久化缓存）
  */
 function getMaskedStock(itemKey: string, actualStock: number, todayConsumed: number): { displayStock: number; isSoldOut: boolean } {
@@ -68,7 +69,8 @@ function getMaskedStock(itemKey: string, actualStock: number, todayConsumed: num
   const calcValue = actualAvailable / 10;
 
   if (calcValue < 80) {
-    return { displayStock: 0, isSoldOut: true };
+    const intVal = Math.floor(actualAvailable / 10);
+    return { displayStock: Math.max(0, intVal), isSoldOut: intVal <= 0 };
   }
 
   let cache: Record<string, { value: number; range: string }> = {};
@@ -158,17 +160,30 @@ export default function MaterialConfigurator({
       return;
     }
     const levelKey = `${customerLevel}级单价` as keyof PriceItem;
-    const priceStr = selectedMaterialPrice[levelKey] || '0';
-    const price = parseFloat(priceStr.replace(/[^0-9.-]+/g, ''));
+    const priceStr = String(selectedMaterialPrice[levelKey] ?? '0');
+    const price = parseFloat(priceStr.replace(/[^0-9.-]+/g, '')) || 0;
     setManualUnitPrice(price);
   }, [selectedMaterialPrice, customerLevel]);
+
+  const isCoupon = useMemo(() => isCouponMaterial(selectedMaterialPrice), [selectedMaterialPrice]);
 
   const availableColors = useMemo(() => {
     if (!materialCode || !selectedMaterialPrice) return [];
     const selectedName = selectedMaterialPrice['物料名称']?.trim();
     if (!selectedName) return [];
-    return inventory.filter(i => i['物料名称']?.trim() === selectedName);
-  }, [inventory, materialCode, selectedMaterialPrice]);
+    const matched = inventory.filter(i => i['物料名称']?.trim() === selectedName);
+    if (matched.length > 0) return matched;
+    if (isCoupon) {
+      return [{
+        '物料名称': selectedName,
+        '颜色': '',
+        '可用量': '9999',
+        ' 物料编码 ': selectedMaterialPrice['物料代码'] || 'BON-001',
+        '规格型号': ''
+      }];
+    }
+    return [];
+  }, [inventory, materialCode, selectedMaterialPrice, isCoupon]);
 
   const getInvKey = (c: InventoryItem, idx: number) => {
     const code = c[' 物料编码 '] || (c as any)['物料编码'];
@@ -199,9 +214,26 @@ export default function MaterialConfigurator({
     }
   }, [availableColors]); // Run when availableColors are ready
 
+  const colorCount = useMemo(() => {
+    if (isCoupon) return 0;
+    const colors = new Set<string>();
+    availableColors.forEach(c => {
+      const col = (c['颜色'] || '').trim();
+      const realAvailable = getRealTimeStockCount(c);
+      if (realAvailable > 0 && col && col !== '-' && col !== '无' && col !== '默认') {
+        colors.add(col);
+      }
+    });
+    if (colors.size > 0) return colors.size;
+    const hasAnyStock = availableColors.some(c => getRealTimeStockCount(c) > 0);
+    return hasAnyStock ? 1 : 0;
+  }, [availableColors, isCoupon, todayConsumption, maskStock]);
+
+
   const totalAvailable = useMemo(() => {
+    if (isCoupon) return 9999;
     return availableColors.reduce((sum, c) => sum + getRealTimeStockCount(c), 0);
-  }, [availableColors, todayConsumption]);
+  }, [availableColors, todayConsumption, isCoupon]);
 
   const itemQuantities = useMemo(() => {
     const result: Record<string, number> = {};
@@ -218,7 +250,7 @@ export default function MaterialConfigurator({
     const itemsWithKeys = availableColors.map((c, idx) => ({
       ...c,
       _key: getInvKey(c, idx),
-      _max: getRealTimeStockCount(c)
+      _max: isCoupon ? 9999 : getRealTimeStockCount(c)
     }));
 
     const activeItems = itemsWithKeys.filter(c => !(c._key in manualQuantities) && c._max > 0);
@@ -287,13 +319,15 @@ export default function MaterialConfigurator({
     return p['物料代码'] || p['法语名'] || p['法语名称'] || p['法语'] || p['Désignation'] || p['Designation'] || p['Nom du produit'] || p['Description'] || '';
   };
 
+  const prevItemsRef = useRef<OrderItem[]>([]);
+
   useEffect(() => {
     const newItems: OrderItem[] = [];
     availableColors.forEach((c, idx) => {
       const key = getInvKey(c, idx);
       const qty = itemQuantities[key] || 0;
       if (qty > 0) {
-        const unitPrice = Number(manualUnitPrice);
+        const unitPrice = (manualUnitPrice !== '' && !isNaN(Number(manualUnitPrice))) ? Number(manualUnitPrice) : 0;
         const nameFr = getFrenchName(selectedMaterialPrice);
         newItems.push({
           id: `${materialCode}-${key}`,
@@ -308,7 +342,20 @@ export default function MaterialConfigurator({
         });
       }
     });
-    onItemsChange(materialCode, newItems);
+
+    // Only notify parent if items actually changed
+    const prev = prevItemsRef.current;
+    if (prev.length === 0 && newItems.length === 0) {
+      return;
+    }
+    const isSame = prev.length === newItems.length && prev.every((p, i) => {
+      const n = newItems[i];
+      return p.id === n.id && p.quantity === n.quantity && p.unitPrice === n.unitPrice && p.materialName === n.materialName;
+    });
+    if (!isSame) {
+      prevItemsRef.current = newItems;
+      onItemsChange(materialCode, newItems);
+    }
   }, [itemQuantities, manualUnitPrice, availableColors, materialCode, selectedMaterialPrice, onItemsChange, isFrench]);
 
   if (!selectedMaterialPrice) return null;
@@ -319,7 +366,7 @@ export default function MaterialConfigurator({
       <div 
         style={{
           border: isActive ? '2px solid var(--primary)' : '1px solid var(--border)',
-          borderRadius: '12px',
+          borderRadius: '14px',
           padding: '12px',
           background: isActive ? '#eff6ff' : 'white',
           transition: 'all 0.2s',
@@ -328,10 +375,12 @@ export default function MaterialConfigurator({
           gap: '8px',
           position: 'relative',
           height: '100%',
-          boxShadow: isActive ? '0 4px 6px -1px rgb(0 0 0 / 0.1)' : 'none'
+          boxShadow: isActive ? '0 4px 6px -1px rgb(0 0 0 / 0.1)' : '0 1px 2px 0 rgb(0 0 0 / 0.05)'
         }}
       >
-        <div style={{ width: '100%', aspectRatio: '1/1', background: '#f8fafc', borderRadius: '8px', overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative' }}>
+        <div 
+          className="w-full aspect-[16/10] sm:aspect-square max-h-56 sm:max-h-none bg-slate-50 rounded-xl overflow-hidden flex items-center justify-center relative shadow-2xs"
+        >
           {selectedMaterialPrice['图片'] ? (
             <img 
               src={selectedMaterialPrice['图片']} 
@@ -341,70 +390,109 @@ export default function MaterialConfigurator({
               onClick={() => onZoomImage(selectedMaterialPrice['图片'])}
             />
           ) : (
-            <span style={{fontSize: '0.6rem', color: '#94a3b8'}}>{isFrench ? 'Pas d\'image' : '无图片'}</span>
+            <span style={{fontSize: '0.7rem', color: '#94a3b8'}}>{isFrench ? 'Pas d\'image' : '无图片'}</span>
           )}
           <div style={{
             position: 'absolute', 
-            bottom: '4px', 
-            right: '4px', 
-            background: totalAvailable <= 0 ? '#ef4444' : 'rgba(255,255,255,0.92)', 
-            padding: '2px 6px', 
-            borderRadius: '4px', 
-            fontSize: '0.65rem', 
+            bottom: '6px', 
+            right: '6px', 
+            background: isCoupon ? '#d97706' : (totalAvailable <= 0 ? '#ef4444' : 'rgba(255,255,255,0.94)'), 
+            padding: '2px 8px', 
+            borderRadius: '6px', 
+            fontSize: '0.7rem', 
             fontWeight: 'bold', 
-            color: totalAvailable <= 0 ? '#ffffff' : (totalAvailable < 100 ? '#ef4444' : 'var(--accent)')
+            boxShadow: '0 1px 2px rgba(0,0,0,0.1)',
+            color: (isCoupon || totalAvailable <= 0) ? '#ffffff' : (totalAvailable < 100 ? '#ef4444' : 'var(--accent)')
           }}>
-            {totalAvailable <= 0 ? (isFrench ? 'Épuisé' : '售罄') : `${totalAvailable} ${isFrench ? 'Disp' : '库存'}`}
+            {isCoupon 
+              ? (isFrench ? 'Bon Promo' : '优惠券')
+              : (totalAvailable <= 0 ? (isFrench ? 'Épuisé' : '售罄') : `${totalAvailable} ${isFrench ? 'Disp' : '库存'}`)}
           </div>
         </div>
 
-        <div style={{fontSize: '0.85rem', fontWeight: 700, color: 'var(--text-main)', lineHeight: '1.2', height: '2.4em', overflow: 'hidden'}}>
-          {isFrench && getFrenchName(selectedMaterialPrice) ? getFrenchName(selectedMaterialPrice) : selectedMaterialPrice['物料名称']}
+        <div style={{
+          fontSize: '0.9rem', 
+          fontWeight: 700, 
+          color: 'var(--text-main)', 
+          lineHeight: '1.25', 
+          minHeight: '1.4em',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'flex-start',
+          gap: '6px'
+        }}>
+          <span style={{ flex: 1, minWidth: 0 }}>
+            {isFrench && getFrenchName(selectedMaterialPrice) ? getFrenchName(selectedMaterialPrice) : selectedMaterialPrice['物料名称']}
+          </span>
+          {colorCount > 0 && (
+            <span 
+              title={isFrench ? `${colorCount} ${colorCount > 1 ? 'couleurs' : 'couleur'}` : `${colorCount}种颜色`}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                minWidth: '20px',
+                height: '20px',
+                padding: '0 3px',
+                borderRadius: '9999px',
+                border: '1.5px solid #dc2626',
+                color: '#dc2626',
+                backgroundColor: '#ffffff',
+                fontSize: '0.75rem',
+                fontWeight: 800,
+                lineHeight: 1,
+                flexShrink: 0,
+                marginTop: '1px'
+              }}
+            >
+              {colorCount}
+            </span>
+          )}
         </div>
 
         {/* Customer Level Price Display placed between Image/Name and Total input */}
         <div style={{
           textAlign: 'center',
-          fontSize: '0.85rem',
+          fontSize: '0.9rem',
           fontWeight: 'bold',
-          color: 'var(--primary)',
+          color: isCoupon ? '#b45309' : 'var(--primary)',
           fontFamily: 'monospace',
-          background: '#f8fafc',
-          padding: '4px 8px',
-          borderRadius: '6px',
-          border: '1px dashed #e2e8f0'
+          background: isCoupon ? '#fef3c7' : '#f8fafc',
+          padding: '5px 8px',
+          borderRadius: '8px',
+          border: isCoupon ? '1px dashed #f59e0b' : '1px dashed #cbd5e1'
         }}>
           CFA {manualUnitPrice !== '' ? Number(manualUnitPrice).toLocaleString() : '-'}
         </div>
         
         {/* Total Input Area */}
         <div style={{marginTop: 'auto'}}>
-          <div style={{display: 'flex', gap: '4px', alignItems: 'center'}}>
-            <span style={{fontSize: '0.7rem', color: 'var(--text-muted)'}}>{isFrench ? 'Qté' : '总量'}:</span>
+          <div style={{display: 'flex', gap: '8px', alignItems: 'center'}}>
+            <span style={{fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-muted)'}}>{isFrench ? 'Quantité' : '总量'}:</span>
             <input 
               type="number"
               min="0"
-              max={totalAvailable}
-              disabled={totalAvailable <= 0}
+              max={isCoupon ? 9999 : totalAvailable}
+              disabled={!isCoupon && totalAvailable <= 0}
               className="theme-input no-spin"
               style={{
                 flex: 1,
-                padding: '4px 8px',
-                fontSize: '0.9rem',
+                padding: '6px 10px',
+                fontSize: '0.95rem',
                 fontWeight: 'bold',
-                borderColor: isActive ? 'var(--primary)' : 'var(--border)',
+                borderColor: isActive ? (isCoupon ? '#d97706' : 'var(--primary)') : 'var(--border)',
                 textAlign: 'center',
-                backgroundColor: totalAvailable <= 0 ? '#f8fafc' : 'white',
-                cursor: totalAvailable <= 0 ? 'not-allowed' : 'text'
+                backgroundColor: (!isCoupon && totalAvailable <= 0) ? '#f8fafc' : 'white',
+                cursor: (!isCoupon && totalAvailable <= 0) ? 'not-allowed' : 'text'
               }}
               value={totalQuantity}
               onChange={(e) => {
                 const val = e.target.value ? Number(e.target.value) : '';
-                if (val !== '' && val > totalAvailable) return;
+                if (val !== '' && !isCoupon && val > totalAvailable) return;
                 setTotalQuantity(val);
                 setManualQuantities({});
               }}
-              placeholder={totalAvailable <= 0 ? (isFrench ? 'Épuisé' : '售罄') : '0'}
+              placeholder={(!isCoupon && totalAvailable <= 0) ? (isFrench ? 'Épuisé' : '售罄') : '0'}
             />
           </div>
 
@@ -451,9 +539,9 @@ export default function MaterialConfigurator({
                     const isManual = key in manualQuantities;
                     if (realAvailable <= 0 && qty <= 0) return null;
                     return (
-                      <div key={key} style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px', borderBottom: '1px solid #f1f5f9', fontSize: '0.7rem'}}>
-                        <span style={{flex: 1}}>{translateColor ? translateColor(c['颜色']) : c['颜色']}</span>
-                        <span style={{color: isOutOfStock ? '#ef4444' : '#94a3b8', fontSize: '0.65rem', marginRight: '8px', fontWeight: isOutOfStock ? 'bold' : 'normal'}}>
+                      <div key={key} style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 8px', borderBottom: '1px solid #f1f5f9', fontSize: '0.75rem'}}>
+                        <span style={{flex: 1, fontWeight: 500}}>{translateColor ? translateColor(c['颜色']) : c['颜色']}</span>
+                        <span style={{color: isOutOfStock ? '#ef4444' : '#94a3b8', fontSize: '0.7rem', marginRight: '8px', fontWeight: isOutOfStock ? 'bold' : 'normal'}}>
                           {isOutOfStock ? (isFrench ? 'Épuisé' : '售罄') : `(${realAvailable})`}
                         </span>
                         <input 
@@ -462,13 +550,14 @@ export default function MaterialConfigurator({
                           max={realAvailable}
                           disabled={isOutOfStock}
                           style={{
-                            width: '45px',
-                            padding: '2px',
+                            width: '56px',
+                            padding: '4px',
                             border: '1px solid',
-                            borderColor: isManual ? 'var(--primary)' : '#e2e8f0',
-                            borderRadius: '2px',
+                            borderColor: isManual ? 'var(--primary)' : '#cbd5e1',
+                            borderRadius: '4px',
                             textAlign: 'center',
-                            fontSize: '0.7rem',
+                            fontSize: '0.8rem',
+                            fontWeight: 'bold',
                             backgroundColor: isOutOfStock ? '#f1f5f9' : 'white',
                             cursor: isOutOfStock ? 'not-allowed' : 'text'
                           }}
@@ -513,7 +602,41 @@ export default function MaterialConfigurator({
               onChange={(e) => setManualUnitPrice(e.target.value ? Number(e.target.value) : '')} 
             />
           </div>
-          <div className="info-label" style={{marginTop: '8px', fontSize: '0.7rem'}}>{isFrench ? 'Produit' : '物料名称'}: {isFrench && getFrenchName(selectedMaterialPrice) ? getFrenchName(selectedMaterialPrice) : selectedMaterialPrice['物料名称']}</div>
+          <div className="info-label" style={{
+            marginTop: '8px', 
+            fontSize: '0.7rem',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '6px'
+          }}>
+            <span style={{ flex: 1, minWidth: 0 }}>
+              {isFrench ? 'Produit' : '物料名称'}: {isFrench && getFrenchName(selectedMaterialPrice) ? getFrenchName(selectedMaterialPrice) : selectedMaterialPrice['物料名称']}
+            </span>
+            {colorCount > 0 && (
+              <span 
+                title={isFrench ? `${colorCount} ${colorCount > 1 ? 'couleurs' : 'couleur'}` : `${colorCount}种颜色`}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  minWidth: '18px',
+                  height: '18px',
+                  padding: '0 3px',
+                  borderRadius: '9999px',
+                  border: '1.5px solid #dc2626',
+                  color: '#dc2626',
+                  backgroundColor: '#ffffff',
+                  fontSize: '0.7rem',
+                  fontWeight: 800,
+                  lineHeight: 1,
+                  flexShrink: 0
+                }}
+              >
+                {colorCount}
+              </span>
+            )}
+          </div>
           <div className="info-label" style={{marginTop: '4px', fontSize: '0.7rem'}}>{isFrench ? 'Stock Total' : '库存总数'}: {totalAvailable}</div>
           <div className="info-label" style={{marginTop: '4px', fontSize: '0.7rem'}}>{isFrench ? 'Code' : '物料编码'}: {materialCode}</div>
           <div style={{marginTop: '8px'}}>

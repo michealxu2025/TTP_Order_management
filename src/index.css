@@ -15,6 +15,7 @@ body {
   background-color: var(--bg);
   color: var(--text-main);
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
   overflow: hidden;
   display: flex;
@@ -69,6 +70,12 @@ body {
   body {
     overflow: auto;
     height: auto;
+    min-height: 100dvh;
+  }
+  #root {
+    height: auto;
+    min-height: 100dvh;
+    overflow: visible;
   }
   .app-header {
     padding: 8px 12px;

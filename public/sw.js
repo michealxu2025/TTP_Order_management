@@ -7,8 +7,16 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('fetch', (e) => {
-  // Simple pass-through for now
-  e.respondWith(fetch(e.request));
+  // Never intercept non-GET or cross-origin requests (e.g., Firebase Auth / Firestore streams)
+  try {
+    const url = new URL(e.request.url);
+    if (e.request.method !== 'GET' || url.origin !== self.location.origin) {
+      return;
+    }
+  } catch (err) {
+    return;
+  }
+  // Let browser handle same-origin GET normally
 });
 
 // Logic for receiving push notifications if implemented later via FCM
